@@ -1,0 +1,2 @@
+# Keep Bash and injected templates usable on Windows checkouts.
+* text=auto eol=lf

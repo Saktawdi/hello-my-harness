@@ -1,0 +1,47 @@
+# 仅作参考。先比较 ~/.codex/config.toml，逐项合并，保留本机账号与 provider。
+# 允许在工作区写入。越界操作按需审批，普通 shell 默认不开放网络。
+approval_policy = "on-request"
+sandbox_mode = "workspace-write"
+web_search = "cached"
+
+[sandbox_workspace_write]
+network_access = false
+
+# 三项都按需启用。联网前确认可发送的内容。私库源码和密钥不发给远端 MCP。
+# 启用后用 codex mcp list 检查注册，在新会话中用 /mcp 检查连接和工具。
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+enabled = false
+# 如服务要求密钥，请从进程环境读取，勿将实际值写入配置。
+# env_http_headers = { CONTEXT7_API_KEY = "CONTEXT7_API_KEY" }
+
+[mcp_servers.deepwiki]
+url = "https://mcp.deepwiki.com/mcp"
+enabled = false
+
+[mcp_servers.playwright]
+command = "npx"
+# 首次运行可能下载包和需要本地浏览器。升级前复核版本。隔离会话以免复用登录状态。
+args = ["-y", "@playwright/mcp@0.0.88", "--isolated", "--headless"]
+enabled = false
+startup_timeout_sec = 45
+
+# Profile 示例（以本机 codex --help 为准）
+# 若 -p 指向 <name>.config.toml，在 ~/.codex/review.config.toml 单独写下面两行，
+# 然后运行 codex -p review。不要粘贴到上面的 MCP 表里。
+# sandbox_mode = "read-only"
+# approval_policy = "on-request"
+# 查 GitHub 最新状态时按需运行 codex --search，或在独立调研 Profile 中设 web_search = "live"。
+
+# Magpie 路由（可选，保持注释）
+# 仅当自己的 Magpie 提供兼容 Responses API 的网关时，在独立 magpie.config.toml
+# 中按实际文档填入以下内容。确认数据去向、可用模型与鉴权后才用 codex -p magpie。
+# 此处 model_provider 只是本地别名。若 Magpie 已管理 Codex 配置，避免再叠加第二套网关。
+# 若网关支持模型分组，填写网关提供的路由标识，按网关配置决定优先级与回退。
+# model_provider = "magpie"
+# model = "<网关确认可用的模型标识>"
+# [model_providers.magpie]
+# name = "Magpie"
+# base_url = "<已核实的 API 基址>"
+# env_key = "MAGPIE_API_KEY"
+# wire_api = "responses"
