@@ -129,8 +129,8 @@ fi
 if ((link)); then
   mkdir -p -- "$HOME/.codex" "$HOME/.agents/skills"
   link_one "$root/global/AGENTS.global.md" "$HOME/.codex/AGENTS.md"
-  for name in tailor arch-design release-version compound-and-prune; do
-    [[ -f $root/skills/$name/SKILL.md ]] || die "missing skill: $name"
-    link_one "$root/skills/$name" "$HOME/.agents/skills/$name"
+  for skill in "$root"/skills/*; do
+    [[ -d $skill && -f $skill/SKILL.md ]] || continue
+    link_one "$skill" "$HOME/.agents/skills/${skill##*/}"
   done
 fi

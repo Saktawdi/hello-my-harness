@@ -32,27 +32,27 @@ bash scripts/bootstrap.sh --target ../demo --stage production --with-openspec --
 | `--force` | 只为内容不同的普通文件生成同名 `.harness-new` 候选，原文件、软链、已有候选都保留。比对后自行处理候选，不要提交它们 |
 | `--link` | 显式安装个人软链。可单独运行，也可与项目注入合用。`--force` 不替换软链 |
 
-没有安装软链时，在目标项目的 Codex 对话中直接说明“请读取母库绝对路径下的 `skills/tailor/SKILL.md`，按它校准当前项目”。其余三个技能同理。这样可先试用，不必改变全局工作习惯。
+没有安装软链时，在目标项目的 Codex 对话中直接说明“请读取母库绝对路径下的 `skills/tailor/SKILL.md`，按它校准当前项目”。其他技能也可按路径调用。
 
 ### 可选的个人安装
 
 先看[全局约定](global/AGENTS.global.md)，确定需要长期启用后再在母库根执行 `bash scripts/bootstrap.sh --link`。该命令只创建以下缺失的链接。
 
 - `~/.codex/AGENTS.md` 指向 `global/AGENTS.global.md`。
-- `~/.agents/skills/` 下逐个链接四个技能目录，保留同级其他技能。技能里的相对引用以母库中的真实 `SKILL.md` 所在目录为准。
+- `~/.agents/skills/` 下逐个链接 `skills/` 中含 `SKILL.md` 的目录，新增技能也会自动发现。已有同名路径及其他技能保留。技能里的相对引用以母库中的真实 `SKILL.md` 所在目录为准。
 
 同名文件即使为空也保留。需要合并时先审差异并妥善保存原件，再处理同名路径。Windows 缺少原生软链权限会报错，此时可直接按路径用技能。迁移或卸载时先核实每个链接的实际目标，只解除本次创建的链接，保留源文件与已有目录。若使用自定义 `CODEX_HOME`，请手动核对全局指令位置，脚本按默认目录安装。
 
-[配置参考](config/codex.config.toml.example) 逐段合并即可。三项 MCP 默认关闭，按需启用 Context7、DeepWiki、Playwright，用 `codex mcp list` 核对。Profile 和 Magpie 只提供注释示例。不要把本机密钥、登录数据或整个个人配置放进母库。
+[配置参考](config/codex.config.toml.example) 逐段合并即可。Context7、DeepWiki、Playwright 默认关闭，Chrome DevTools MCP 默认保留为注释。按需启用后用 `codex mcp list` 核对。Profile 和 Magpie 只提供注释示例。不要把本机密钥、登录数据或整个个人配置放进母库。
 
 ## 日常四阶段飞轮
 
 1. **播种**。选择项目根和阶段，运行一次脚本。存量项目有自己的 `AGENTS.md` 时先读原文。需要比较才加 `--force`。
-2. **裁剪与开发**。在项目里调用 `$tailor`，最多回答三题，留下不足 100 行的真实约定。按[变更工作流](docs/change-workflow.md) 选择 Track。先审 Plan 再写码，微改走快速通道。发版时按[双轨版本与 Git 规范](docs/versioning-and-git.md) 准备变更。
+2. **裁剪、开发与验收**。在项目里调用 `$tailor`，最多回答三题，留下不足 100 行的真实约定。按[变更工作流](docs/change-workflow.md) 选择 Track。先审 Plan 再写码，微改走快速通道。有界面的功能完成后或发版前，新开黑盒会话执行 `$browser-uat`。发版时按[双轨版本与 Git 规范](docs/versioning-and-git.md) 准备变更。
 3. **反哺**。迭代结束后用 `$compound-and-prune Mode A` 复盘。真实踩坑放进项目 `LESSONS.md`。只有能说清其他项目在什么条件下也会踩坑，才提出去除私有信息的母库补丁，审过再合入。
 4. **修剪**。每两周按需运行 `$compound-and-prune Mode B`。对照实际命令、依赖和近期故障，删除失效规则、合并重复项、归档验收完成的 OpenSpec 变更。无证据不加规则，不自动安排定时任务。
 
-## 四个技能
+## 五个技能
 
 斜杠写法用作工作流简称。安装后，在 Codex CLI 用 `/skills` 选择或在提示中用 `$` 点名。未安装时按上面的方式提供完整文件路径。
 
@@ -60,6 +60,7 @@ bash scripts/bootstrap.sh --target ../demo --stage production --with-openspec --
 | --- | --- |
 | [/tailor](skills/tailor/SKILL.md) | `$tailor 把项目升到 MVP，只保留能核实的命令，保留人工规则。` |
 | [/arch-design](skills/arch-design/SKILL.md) | `$arch-design 设计导出任务模块。先联网看同类实现，讲清边界、日志和成本，等我拍板。` |
+| [/browser-uat](skills/browser-uat/SKILL.md) | `$browser-uat 按 MVP 验收预发布环境的筛选和导出。用测试账号，逐项给操作路径、截图、Console 和 Network 证据。` |
 | [/release-version](skills/release-version/SKILL.md) | `$release-version 检查本次修复，产品版不变。给出版本映射、提交和 Tag 草案。` |
 | [/compound-and-prune](skills/compound-and-prune/SKILL.md) | `$compound-and-prune Mode A 复盘本轮故障。` 或 `$compound-and-prune Mode B 做双周修剪。` |
 
@@ -72,6 +73,8 @@ bash scripts/bootstrap.sh --target ../demo --stage production --with-openspec --
 | 新项目或新核心模块 | Track 2 查 GitHub，确认设计与分步 Plan | 每步演示并核对契约和维护成本 |
 
 Prototype 先强类型或 Build，再目测主路径。MVP 增加关键失败路径和接口冒烟。两档都禁止主动堆重单测，只为真实踩过的核心故障补极简回归。Production 按发布风险检查兼容、迁移和回滚。
+
+有界面的功能验收在干净会话中执行 [浏览器 UAT](skills/browser-uat/SKILL.md)。只带目标 URL、测试账号和需求或 OpenSpec 验收标准，使用隔离浏览器。按档位走完必查项，保存双视口截图和诊断结果。只有通过门禁并提供真实证据才能放行。无界面的项目继续用真实请求或任务结果验收。
 
 [日志规范](docs/logging-standard.md) 适用于中大型项目、MVP、Production 和所有 Track 2 的架构评审。业务记录状态变化，系统切面收敛慢请求、异常、超时和启停，按链路 ID 关联。探活和静态资源静默，所有输出集中脱敏。Track 0 无需日志框架。
 

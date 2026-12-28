@@ -7,7 +7,7 @@ web_search = "cached"
 [sandbox_workspace_write]
 network_access = false
 
-# 三项都按需启用。联网前确认可发送的内容。私库源码和密钥不发给远端 MCP。
+# MCP 都按需启用。联网前确认可发送的内容。私库源码和密钥不发给远端 MCP。
 # 启用后用 codex mcp list 检查注册，在新会话中用 /mcp 检查连接和工具。
 [mcp_servers.context7]
 url = "https://mcp.context7.com/mcp"
@@ -22,9 +22,25 @@ enabled = false
 [mcp_servers.playwright]
 command = "npx"
 # 首次运行可能下载包和需要本地浏览器。升级前复核版本。隔离会话以免复用登录状态。
-args = ["-y", "@playwright/mcp@0.0.88", "--isolated", "--headless"]
+# 需要在测试浏览器手动登录时，可去掉 --headless，保留 --isolated。
+# 仅用 Playwright MCP 模拟离线时，可将 --caps=testing 改为 --caps=testing,network。
+args = ["-y", "@playwright/mcp@0.0.88", "--isolated", "--headless", "--caps=testing"]
 enabled = false
 startup_timeout_sec = 45
+
+# 浏览器验收可优先使用 Playwright CLI（@playwright/cli）或 Vercel agent-browser。
+# 两者在 shell 中运行，先用 --help 确认可用。每轮使用独立测试会话并显式保存快照与截图。
+# CLI 不可用时再启用上面的 Playwright MCP，或使用可隔离的 Codex 桌面端内置浏览器。
+
+# Chrome DevTools MCP 用于 Console、Network 与弱网等模拟。按需取消下面五行的注释。
+# 首次运行可能下载固定版本的包。启用前核对本机 Node.js 与 Chrome 兼容性。
+# 只使用隔离 Chrome 和测试账号。不要启用 --auto-connect 或复用个人 Profile。
+# 以下参数关闭使用统计及向 CrUX 发送追踪 URL，并遮蔽部分敏感网络头。留证前仍须检查并脱敏。
+# [mcp_servers.chrome-devtools]
+# command = "npx"
+# args = ["-y", "chrome-devtools-mcp@1.17.0", "--isolated", "--no-usage-statistics", "--no-performance-crux", "--redact-network-headers"]
+# env = { CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY = "1" }
+# startup_timeout_sec = 45
 
 # Profile 示例（以本机 codex --help 为准）
 # 若 -p 指向 <name>.config.toml，在 ~/.codex/review.config.toml 单独写下面两行，

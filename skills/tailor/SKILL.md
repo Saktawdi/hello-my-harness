@@ -11,6 +11,7 @@ description: 冷启动、接手存量仓库、升档或用户要求 /tailor 时�
    - Web 候选为 pnpm、TypeScript、React、Tailwind CSS、shadcn/ui。内容和 SEO 看 Next.js，交互工具看 TanStack Start 或 Vite，小型 TS API/MCP 看 Hono。确认项目有 tsc 和适用配置再采用 `pnpm exec tsc --noEmit`。有专用脚本或项目引用时遵循仓库。
    - AI / 数据后端候选为 uv、FastAPI、Pydantic、Ruff，类型检查按已有配置选 pyright 或 mypy。双端确认 OpenAPI 导出、TS 客户端生成脚本和差异检查。偏好只作线索，不驱动迁移。
 4. **按档位裁剪**。保留具体目标、边界、命令、Non-goals、MCP 触发、对应 Track、审 Plan、验证梯子、Git 授权和 `LESSONS.md` 引用。原型和 MVP 避免重型单测，真实核心故障才补最小回归。Production 追加适用的发布、迁移和回滚检查。
+   - 有界面的项目保留 `$browser-uat` 触发条件。功能完成后或发版前新开黑盒会话，用测试账号按档位验收，逐项留存截图与 Console、Network 证据。核实测试入口，未知时标待确认。
    - 普通 Prototype 只要求输出简洁、无敏感信息，不强制框架。Track 2 或中大型项目仍在架构阶段明确日志设计。Track 0 不引入框架。
    - **MVP / Production 自动写入**一条结合项目入口的日志提醒。按母库 [日志规范](../../docs/logging-standard.md) 区分 `business` 业务跃迁与 `system` 入口切面，透传 `request_id` / `trace_id`，统一脱敏。探活与静态资源静默，关闭逐条 URL 输出，正式代码禁散落 `console.log` / `print`。未知的中间件位置标待核，缺方案先补设计。把关键约束直接写入项目，避免失效的母库相对链接。
 5. **落地和验收**。已有种子就地精简，缺文件时参考 [种子](../../templates/AGENTS.seed.md)。若已有人工规则与目标冲突，展示拟合并差异并保留原文至确认。不得为压行数直接丢规则。只改项目约定，去掉未替换占位和重复内容，核实路径，检查总行数严格小于 100。报告阶段、真实命令来源、保留的约定与 `/diff`。不自动提交。
