@@ -42,6 +42,16 @@ startup_timeout_sec = 45
 # env = { CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY = "1" }
 # startup_timeout_sec = 45
 
+# oraios/serena 用于大项目的 LSP 符号定位、调用方与引用追踪。优先用它查上下游，纯文本搜索补查动态入口和配置。
+# 按需运行 uv tool install -p 3.13 serena-agent。核对 serena start-mcp-server --help 再启用本地 stdio 配置。
+# 桌面端若无法找到 serena，将 command 改为本机已安装的可执行文件绝对路径。
+# 会话开始时核对激活的项目。CLI 可从工作目录识别仓库。桌面端必要时显式激活目标根目录。
+# 仅索引可信项目。首次使用可能下载语言服务器。保持面板关停，勿将私有代码和索引日志外发。
+# [mcp_servers.serena]
+# command = "serena"
+# args = ["start-mcp-server", "--context=codex", "--project-from-cwd", "--enable-web-dashboard=false", "--enable-gui-log-window=false"]
+# startup_timeout_sec = 45
+
 # Profile 示例（以本机 codex --help 为准）
 # 若 -p 指向 <name>.config.toml，在 ~/.codex/review.config.toml 单独写下面两行，
 # 然后运行 codex -p review。不要粘贴到上面的 MCP 表里。

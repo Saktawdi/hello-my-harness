@@ -11,6 +11,7 @@ Usage: bash scripts/bootstrap.sh --target DIR [--stage prototype|mvp|production]
 
   --target DIR     Create missing AGENTS.md, LESSONS.md and CHANGELOG.md.
   --stage STAGE    Render the project stage (default: prototype).
+                   Also seed ARCHITECTURE.md for mvp and production.
   --with-openspec  Seed openspec/config.yaml, specs/ and changes/.
   --force          Write a differing seed to an unused .harness-new sidecar.
   --link           Link global AGENTS.md and each personal skill under HOME.
@@ -49,9 +50,9 @@ if ((link)); then
   [[ -n ${HOME:-} && -d $HOME ]] || die 'check HOME before linking'
 fi
 
-logging='保持输出简洁，拒绝无意义 URL 刷屏。没有额外风险不强制日志框架。'
+logging='小型原型保持输出简洁。中大型项目或 Track 2 在设计时分离业务与系统日志，统一切面、链路上下文和脱敏。'
 if [[ $stage != prototype ]]; then
-  logging='按母库 docs/logging-standard.md 审查 business 和 system 双通道、入口切面、request_id 与 trace_id 透传、统一脱敏和探活静默。'
+  logging='在设计时分离 `business` 与 `system` 通道，统一入口切面、`request_id` / `trace_id` 透传与脱敏，探活与静态资源静默。'
 fi
 render() {
   if [[ $1 == "$root/templates/AGENTS.seed.md" ]]; then
@@ -124,6 +125,9 @@ if [[ -n $target ]]; then
   seed "$root/templates/AGENTS.seed.md" "$target/AGENTS.md"
   seed "$root/templates/LESSONS.seed.md" "$target/LESSONS.md"
   seed "$root/templates/CHANGELOG.seed.md" "$target/CHANGELOG.md"
+  if [[ $stage != prototype ]]; then
+    seed "$root/templates/ARCHITECTURE.seed.md" "$target/ARCHITECTURE.md"
+  fi
   if ((openspec)); then seed_openspec "$target"; fi
 fi
 if ((link)); then
