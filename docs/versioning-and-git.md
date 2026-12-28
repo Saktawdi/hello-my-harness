@@ -26,11 +26,35 @@
 
 ## 提交与分支
 
-- 采用 Conventional Commits 的个人子集。必填小写类型、具体作用域和简洁中文或英文摘要，格式 `type(scope): 摘要`。类型限 `feat|fix|refactor|docs|chore|perf|style`。破坏性改动在正文后单列 `BREAKING CHANGE: 影响与迁移办法`。
-- `feat` 新能力，`fix` 修 Bug，`refactor` 等价重构，`docs` 文档，`chore` 工具或杂务，`perf` 性能，`style` 不影响行为的格式调整。例 `fix(export): 保留空结果的表头`。禁止 `wip`、`update`、`fix bug` 等空泛提交，即使带了类型也不行。
-- 开始看 `git status -sb`、当前分支与目标基线。服从已有分支策略。需要新分支时一事一支，如 `feat/filter-export-by-status`。避免在主分支堆实验、套分支或夹带无关格式化。分支已有他人工作时保留现场并确认归属。
-- 一次提交只做一件可独立审查和回退的事。先列拟提交路径，核对工作树、暂存区和未跟踪文件。只纳入本次明确范围，避免全量暂存与混入已有暂存内容。探索性碎改合并前必须整理或采用 Squash 合并，保留有意义的最终标题。
-- Agent 默认展示差异、检查结果与提交建议。未经明确许可不得 `git commit`、`git push`、打 Tag、合并、清理分支或发布。严禁擅自 force push、复杂 rebase 或改写共享历史。获得提交授权不代表拥有推送授权。
+一次提交只做一件能独立审查、验证和回退的事。开工先核对当前分支与目标基线，遵循项目分支策略。需要新分支时一事一支，如 `feat/filter-export-by-status`。
+
+### 三类强制触发时机
+
+1. **完成里程碑**。单个子任务、独立模块或 Bug 修复验证通过，Agent 必须立即主动发起原子提交，不等用户催促。
+2. **进入高风险改动前**。大重构、公共契约变更或核心依赖升级前，若工作区有未提交改动，必须先做安全 Checkpoint 提交，留下可回退的基线。
+3. **即将混入无关任务**。工作区开始跨多个无关关注点时，先按关注点拆分，逐一提交已完成部分，再继续开发。
+
+### 分支与操作授权
+
+项目 `AGENTS.md` 的 `Git Commit Mode` 字段指定 `git_commit_mode`。推荐特性分支用 `auto`，主干（`main` / `master`）用 `confirm`。Worktree 按实际检出的分支判断，未配置或无法匹配时按 `confirm` 主动发起。
+
+- 启用 `git_commit_mode = auto` 时，四步自检通过后直接执行本地 `git commit`，汇报提交 hash 和变更摘要。
+- 启用 `git_commit_mode = confirm` 时，主动精准暂存并完成自检，展示暂存前的 `git diff --stat`、实际待提交的 `git diff --cached --stat` 和拟用提交信息。用户确认即提交，已有明确单次授权按原范围执行。
+
+**绝对红线**。任何模式下，`git push`、打标签（`git tag`）、强推（force push）、`git reset --hard`、复杂 rebase 都必须事先获得用户对该操作的明确确认。合并、清理分支、建远端、改写共享历史和发布也须单独授权。
+
+### 提交前四步自检（Pre-Commit Gate）
+
+1. **限定范围**。先看 `git status -sb`、`git diff --stat` 和已有暂存差异。排除无关文件、临时文件和误改，显式 `git add -- <path>`，同文件混有其他改动时用 `git add -p -- <path>`。禁止 `git add .`，不得覆盖或夹带用户已有的暂存内容。
+2. **检查暂存内容**。逐项审阅 `git diff --cached`，确认无密钥、令牌等敏感凭据，无遗留的 `console.log` / `print` 调试输出。运行 `git diff --cached --check`。
+3. **通过静态门禁**。按当前项目档位运行适用的类型检查、Lint 和构建，保留既有 CI 要求。确认待提交版本能独立通过，禁止提交无法编译或明显损坏的半成品。
+4. **写清意图**。遵守 Conventional Commits，格式为 `type(scope): 精准意图`，类型限 `feat|fix|refactor|docs|chore|perf|test`，如 `fix(export): 保留空结果的表头`。禁用 `wip`、`update`、`fix bug` 等空泛摘要。非平凡改动空一行后用 1–2 行正文说明原因（Why）。破坏性改动另列 `BREAKING CHANGE: 影响与迁移办法`。
+
+Checkpoint 同样要过四步自检。无法隔离他人改动或任一步未通过时，禁止提交，保留现场并说明阻塞，暂停后续高风险或跨关注点改动。
+
+### 分支收尾
+
+合并回主干前检查提交历史。若有探索性 Checkpoint，主动提示用户按独立回退单元整理或 Squash，保留意图清晰、可独立验证的提交，便于随时 `git revert` 和 `git bisect`。
 
 ## 发版前后检查
 

@@ -2,7 +2,7 @@
 
 ## 成熟度档位
 
-当前档位 `{{STAGE}}`（Prototype / MVP / Production）。
+当前档位 `{{STAGE}}`（Prototype / MVP / Production）。`Git Commit Mode: auto (feature branch) / confirm (main)`
 
 ## 真实命令
 
