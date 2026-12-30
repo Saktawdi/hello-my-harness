@@ -1,7 +1,8 @@
 schema: spec-driven
 context: |
   一个 change 只解决一个可验收目标。复用仓库的真实命令与边界。
-  从项目 AGENTS.md 确认阶段，读相关 LESSONS.md，未知项先问。
+  从项目 AGENTS.md 确认阶段、文档指针与版本单一事实来源。先自查事实，再按决策树前沿分轮确认取舍。
+  公开仓库只分享脱敏结论，个人踩坑、变更草稿和验收证据本地忽略。外部 PR 遵守上游，不注入文件或擅改版本，提交强制 confirm。
   原型和 MVP 优先强类型、构建与目测冒烟，不主动加入重型单测。
   仅对真实踩过的核心故障增加最小回归。任何阶段都不输出敏感数据。
 rules:
@@ -27,7 +28,7 @@ lifecycle:
     check-archive:
       instructions: 逐项核对任务、验收、审查与严格校验，确认主规范增量。未完成或有冲突则暂停归档。
     verify-archive:
-      instructions: 确认变更离开活动列表，复核主规范差异并严格验证。仅将真实故障提炼到 LESSONS.md。
+      instructions: 确认变更离开活动列表，复核主规范差异并严格验证。按项目指针提炼真实故障，公开仓库的个人经验只在本地留存。
   triggers:
     - { "on": change.create.before, action: check-scope, mode: auto }
     - { "on": change.apply.before, action: review-plan, mode: auto }

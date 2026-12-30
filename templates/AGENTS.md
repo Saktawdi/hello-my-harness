@@ -2,7 +2,15 @@
 
 ## 成熟度档位
 
-当前档位 `{{STAGE}}`（Prototype / MVP / Production）。`Git Commit Mode: auto (feature branch) / confirm (main)`
+当前档位 `{{STAGE}}`（Prototype / MVP / Production）。`Git Commit Mode: confirm`，按实际分支约定填写 `git_commit_mode`。
+
+## 版本单一事实来源（Version SSoT）
+
+`<发布单元 → 权威清单路径与字段 → 派生文件及同步、验证命令>`。Monorepo 标明统一或独立发版，按单元填写。清单 `X.Y.Z`，Tag 和对外 `vX.Y.Z`。来源待核实时先不改号。
+
+## 外部 PR 贡献者约束（可选）
+
+遵守上游规范和 `CONTRIBUTING.md`。只改 PR 范围，不注入个人配置、修改忽略项或擅改版本，所有分支 `confirm`。公开内容先脱敏。
 
 ## 真实命令
 
@@ -39,6 +47,9 @@
 
 涉及子目录时，沿项目根到目标目录主动读取适用的 `AGENTS.md`，同目录优先 `AGENTS.override.md`。
 
-- `ARCHITECTURE.md`（如有）。核对依赖方向、公共入口、业务域与门禁。
-- `LESSONS.md`。在相关模块改动或复盘时查已知故障。
-- `openspec/`（如有）。按变更范围查验收条件与主规范。
+- 规格 → `{{SPEC}}`
+- 架构 → `{{ARCH}}`
+- 踩坑 → `{{LESSONS}}`
+- 变更日志 → `{{CHANGELOG}}`
+
+公开仓库只分享脱敏内容。个人踩坑、变更草稿和 `uat-report/` 保持本地忽略，核对未被 Git 跟踪。
