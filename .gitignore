@@ -1,0 +1,11 @@
+/target/
+/bin/
+/.serena/
+*.exe
+/uat-report/
+uat-secrets.schema.json
+.env
+.env.*
+*.bak*
+.DS_Store
+Thumbs.db

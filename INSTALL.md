@@ -59,6 +59,12 @@ bash scripts/bootstrap.sh --copy-global --host antigravity --replace-global
 
 **回退**时按输出逐项核对，保留安装后新增的个人改动。移开本次创建的副本或解除已核实的链接，将对应备份移回原路径。原先缺失的项无需恢复。跨项安装不保证整批回滚，中途失败先查已完成项与备份。卸载也只处理本次安装的路径，勿删除链接目标或整个宿主目录。
 
+### 使用 CLI 管理宿主
+
+通过 `hmh source add <标识> <地址>` 注册母库。`--public` 和 `--private` 仅适用于本地源。HTTPS 匿名探测遇到 401 或 403 才转入私有源流程，网络故障和其他 HTTP 错误直接报告。公开仓库显式选择 `--auth pat` 会返回 `ERR_PUBLIC_PAT`，请省略该选项。
+
+`hmh global sync --host <宿主>` 默认使用软链，`--copy-global` 使用副本。每次实际变更均返回 `backup`，首次安装也可撤销。运行 `hmh global rollback --host <宿主> [--backup <文件名>]` 恢复指定清单，省略文件名时选最新清单。若检测到安装后的手工修改则停止。Bash 直接安装的备份沿用上面的手工回退流程。
+
 ## 可选的项目初始化
 
 仅在用户另行指定本人主导的项目时执行。先核对归属、档位、文档指针和 Git 状态。**外部 PR 客场零写入**，禁止运行项目初始化、修改忽略项或擅改版本，遵守上游和 `CONTRIBUTING.md`，所有分支提交强制 `confirm`。
@@ -79,41 +85,39 @@ bash scripts/bootstrap.sh --target "../legacy" --stage production --local-only
 
 ## 验收助手契约
 
-Phase 0 只定义外部单文件程序 `~/.hello-my-harness/bin/hmh` 的调用方式。Windows 使用 `%USERPROFILE%\.hello-my-harness\bin\hmh.exe`。母库不含实现，不下载、编译或安装程序。下文 `hmh` 仅指用户已核实来源的固定绝对路径。缺程序、未核实来源或不能保证隔离时，对应验收标 `BLOCKED`，禁止搜索项目内同名程序或回退到明文。
+从本仓库 GitHub Releases 下载匹配平台与架构的 `hmh`，核对 `SHA256SUMS` 后改名安装。也可在可信母库根执行 `cargo build --release --locked -p hmh-cli`，使用 `target/release/` 下的成品。Unix 安装到 `~/.hello-my-harness/bin/hmh` 并赋予用户执行权限，Windows 安装到 `%USERPROFILE%\.hello-my-harness\bin\hmh.exe`。下文 `hmh` 代表核实过的固定绝对路径。缺程序或无法隔离时标 `BLOCKED`，禁止搜索项目内的替代程序。
 
-在**项目根**确认 `git ls-files -- uat-report` 无输出，`git check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 `.git/info/exclude` 中直接忽略整个目录的规则。缺失时经授权添加 `/uat-report/` 再检查。用户级忽略及只匹配子项的 `uat-report/*` 都不够。遇到已跟踪产物、路径越界、软链或未忽略则拒绝初始化。
+在 Git 项目根确认 `git ls-files -- uat-report` 无输出，`git check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 `.git/info/exclude` 的直接目录规则。缺失时经授权加入 `/uat-report/` 再检查。用户级忽略和只匹配子项的 `uat-report/*` 都不够。非 Git 目录以 `--cwd` 的规范路径为根并派生独立标识，移动后标识会变化。Git 元数据损坏时停止。日后纳入版本管理前先忽略整个报告目录。
 
 ```bash
-# 从母库根启动，只做验收初始化。Monorepo 用 <app>-<journey-slug>
+# 在母库根执行，目标路径可以有空格
 bash scripts/bootstrap.sh --target "../demo" --init-uat shop-checkout
 ```
 
-脚本只调用 `init`，屏蔽其输出，复查隔离与 `uat-report/active/<journey-slug>/` 后，在 `uat-report/` 顶层放两个各三行的 `uat-vault.cmd` 和 `uat-vault.sh`。它们只切换到项目根并转发非敏感参数及退出码。Agent 直接调用受信全局路径。无验收授权时不执行本节。
+脚本调用 `hmh uat init --cwd <项目根> --journey <slug>`，透传标准输出、错误流与约定退出码。CLI 在 `uat-report/` 维护三行启动器 `uat-vault.cmd` 和 `uat-vault.sh`，只转到项目根执行 `hmh uat edit --cwd <项目根>`。已有异构启动器会触发冲突，先检查再处理。Agent 始终直接调用受信程序。
 
-| 命令 | 契约 |
+下列命令在目标根执行，或加全局 `--cwd <目录>`。`--json` 将回执压成单行。成功返回 `{"ok":true,...}`，失败返回 `{"ok":false,"code":"...","params":{...}}`。键名、用途、旅程和关键词只能写非敏感标识。字段类型为 `password`（默认）、`text`、`token`、`cookie`、`totp`。
+
+| 命令 | 成功回执中的字段与约束 |
 | --- | --- |
-| `hmh uat init --journey <slug>` | 复核工作树及忽略规则，准备独立轮次。已有活动旅程先确定续跑或归档 |
-| `hmh uat request --journey <slug>` | 在本机受信界面请求测试环境与角色授权，选择 `totp` 或人工接管 |
-| `hmh uat status --journey <slug>` | 只报告状态枚举 |
-| `hmh uat edit --journey <slug>` | 用户在受信界面录入或更新，Agent 不观察 |
-| `hmh uat inject --journey <slug>` | 只用于已授权来源与隔离会话，`totp` 留在受信端 |
-| `hmh uat wait-login --journey <slug>` | 人工接管时停止浏览器操作，等待用户完成 |
-| `hmh uat redact --journey <slug>` | 受信端内存中脱敏并复核，仅保存通过检查的成品 |
-| `hmh uat archive --journey <slug> --keyword <简短关键词>` | 复检后归档到 `uat-report/archive/<简短关键词>-<YYYYMMDD>-<HHMMSS>/`。冲突或失败保留活动目录 |
+| `hmh uat init [--journey <slug>]` | `initialized` 和 `journey`。指定旅程才创建 `uat-report/active/<slug>/`。同名可续跑，另开前须归档 |
+| `hmh uat request --key <键> --desc <用途> [--type <类型>]` | `key`。只把声明写入 `uat-report/uat-secrets.schema.json`，不接收字段值 |
+| `hmh uat status` | `keys` 数组，每项仅 `key`、`desc`、`status`（`ready`、`missing`、`corrupt`）。单条损坏报 `ERR_VAULT_INTEGRITY`，仅缺项报 `SECRET_MISSING`，两者均在 `params.keys` 保留其余结果 |
+| `hmh uat edit [--key <键> [--desc <用途>] [--type <类型>]] [--origin <测试页> [--cdp <本机端点>]] [--journey <slug>]` | `status=ready`。用户在 TTY 隐藏输入，省略键时补缺并重录损坏项。浏览器授权同时指定来源、端点和已初始化的旅程。已有值用 `--key` 重新绑定 |
+| `hmh uat inject --cdp <本机端点> --key <键> [--journey <slug>] <目标>` | `key`、`action`。目标四选一，`--selector <CSS或@ref>` 支持输入框、`textarea` 和 `contenteditable`，可加 `--submit`、`--mask-after`。另有 `--cookie <名>`、`--local-storage <名>`、`--header <头名>` |
+| `hmh uat inject --cdp <本机端点> --restore-storage [--journey <slug>]` | `action=restored`。只在原授权有效期内向同一隔离页面恢复 `wait-login` 加密保存的同源 LocalStorage 和符合条件的本站 Cookie。不可与键或其他目标合用，重新授权后须重新登录 |
+| `hmh uat wait-login --cdp <本机端点> --success-url <同源路径或地址> [--journey <slug>] [--timeout <秒>]` | `status=ready`。需要 TTY，用户接管登录。允许尾部 `*`，默认等待 120 秒，上限 900 秒 |
+| `hmh uat redact <文件>` | `redacted` 布尔值。先原子替换 `uat-report/active/` 下 UTF-8 文本中的已知凭据，再检查通用敏感模式。失败时文件可能已部分脱敏，禁止分享或归档 |
+| `hmh uat archive --keyword <关键词> [--journey <slug>]` | `archive` 为相对路径 `uat-report/archive/<关键词>-<YYYYMMDD>-<HHMMSS>/`。复查唯一活动旅程，失败保留原目录 |
 
-外部程序以 `git rev-parse --git-common-dir` 的规范化真实绝对路径派生不透明的 `repo_id`。同仓库 Worktree 共享用户目录下的加密存储，独立克隆分开。授权、会话与报告按工作树和旅程隔离。不得把密文、程序本体、配置、登录态或密钥放进报告目录。
+`edit`、`inject`、`wait-login` 的默认旅程为 `default`。Git 工作树按规范化的 `git rev-parse --git-common-dir` 派生 `repo_id`，同仓库的工作树共享用户目录下的加密库，独立克隆分开。报告、授权和会话按工作树与旅程隔离。密文、密钥、程序本体与登录态不得进入报告目录。
 
-**三道防泄露铁门**适用于所有命令和异常路径。
-
-1. 凭据只进受信输入端，禁止经消息、参数、环境变量、剪贴板、文件或日志传递。程序物理禁用明文输出与导出开关，输出仅准固定状态、错误码或安全相对路径。
-2. 授权前至登录结束全程停采，关闭截图、录屏、快照、DOM、Console、Network 及追踪。人工接管期间停止浏览器操作。恢复前丢弃登录期缓冲。
-3. 画面、诊断和报告先在受信端内存中脱敏，通过后才能落盘或展示。脱敏失败禁止写入和归档。完整流程见 [$browser-uat](skills/browser-uat/SKILL.md)。
+`--header` 仅接受绑定来源的 `token` 类型和 `Authorization` 或 `X-*` 头名。完整头值由用户在 `edit` 中录入，只向授权页当前路径发一次同源 GET，不带查询串，不跟随重定向。凭据禁止经对话、参数、环境变量、剪贴板、文件或日志传递。授权前至登录结束全程停采，恢复前丢弃登录期缓冲。证据须先在受信端脱敏，`redact` 仅作补救与复核。完整流程见 [$browser-uat](skills/browser-uat/SKILL.md)。
 
 | 退出码 | 处理 |
 | --- | --- |
-| `0` | 当前命令成功，仍须独立核对验收结果 |
-| `10` | 待人工，交还控制，只允许 `status` 或 `wait-login` |
-| `20` | 取消或超时，停止本轮 |
-| `30` | 安全拒绝，停止并排查隔离条件 |
-| `40` | 依赖缺失或执行错误，停止并报告缺口 |
-| 其他 | 一律阻断，初始化脚本转为 `40` |
+| `0` | 命令成功，另行核对验收结果 |
+| `1` | 通用错误，包括超时或缺程序。脚本将 CLI 未知退出码归入此类 |
+| `2` | 缺少 UAT 凭据、非 TTY、密钥环不可用或需人工介入 |
+| `3` | 文件、来源或活动旅程冲突，确认后再操作 |
+| `4` | 防泄露或安全拦截，停止并核查隔离条件 |

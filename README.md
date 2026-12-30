@@ -1,12 +1,16 @@
 # hello-my-harness
 
-一份可投影到 Codex、Claude Code / Desktop 和 Antigravity 的个人工程约定。母库只维护纯文本规范、模板和 Bash 安装脚本。
+一份可投影到 Codex、Claude Code / Desktop 和 Antigravity 的个人工程约定。母库包含规范、模板、Bash 安装脚本、Rust 核心库 `hmh-core` 与命令行工具 `hmh`。
 
 - [全局规则](global/AGENTS.global.md)和项目 `AGENTS*.md` 被动常驻。前者只装入宿主用户目录，绝不放进业务项目 `.codex/`。后者记录项目命令、边界与事实来源。
 - [六个主动技能](#六个主动技能)只在用户点名时执行。长流程和检查表按需查阅，不自动串联。
 - [安装指南](INSTALL.md)可连同 GitHub 链接直接交给 Agent。先确认宿主与安装范围，默认保留已有文件。
 
 ## 从哪里开始
+
+需要 CLI 时，从本仓库 GitHub Releases 选择对应平台的单文件程序，核对 `SHA256SUMS` 后按[安装指南](INSTALL.md#验收助手契约)放到受信目录。也可以从审过的源码运行 `cargo build --release --locked -p hmh-cli`。预编译程序不随仓库分发。
+
+`hmh` 与 `bootstrap.sh --init-uat` 共用退出码。`0` 成功，`1` 通用错误，`2` 缺凭据、非 TTY 或需人工介入，`3` 冲突需确认，`4` 防泄露或安全拦截。`hmh --json` 输出单行回执。
 
 把母库放在业务项目之外的长期目录。在母库根用 Bash 或 Windows Git Bash 运行。以下命令按需单选，替换目标路径。脚本不安装依赖、不初始化 Git、不提交或推送。
 

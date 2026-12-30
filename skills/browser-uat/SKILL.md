@@ -15,31 +15,29 @@ description: 仅在用户点名 $browser-uat 或 /browser-uat 时，用隔离浏
 
 ## 初始化与全局 CLI 契约
 
-Phase 0 只约定外部单文件程序 `~/.hello-my-harness/bin/hmh`（Windows 为 `.exe`）。下文 `hmh` 只代表该受信绝对路径。禁止从项目、搜索路径或下载的脚本替代。缺失、来源未核实或能力不全时停止受影响的验收，不借助明文或临时目录降级。
+只使用已核验的 `~/.hello-my-harness/bin/hmh`（Windows 为 `%USERPROFILE%\.hello-my-harness\bin\hmh.exe`）。下文 `hmh` 指固定绝对路径。程序缺失、来源不明或无法隔离时标 `BLOCKED`。在项目根操作，或传 `--cwd <项目根>`。
 
-1. 用 `git rev-parse --show-toplevel` 定位 `<repo-root>`。在根目录用 `git ls-files -- uat-report` 确认零跟踪，`git check-ignore -v -- uat-report/` 确认整目录忽略规则来自根 `.gitignore` 或 `git rev-parse --git-path info/exclude` 解析出的 `.git/info/exclude`。用户级忽略和 `uat-report/*` 不算。缺规则时经授权加入 `/uat-report/` 再验，遇到有效反向规则、软链、越界路径或无 Git 则停止。初始化与每次写入前由 CLI 复查。
-2. 从根目录执行 `hmh uat init --journey <journey-slug>`。普通项目使用简短小写英文数字和连字符，Monorepo 使用 `<app>-<journey-slug>`。本轮在 `<repo-root>/uat-report/active/<journey-slug>/`，每次复验保留独立轮次。已存在的活动旅程须明确续跑或先归档，绝不覆盖。
-3. CLI 内部用 `git rev-parse --git-common-dir` 解析真实绝对路径，规范化分隔符和平台大小写后派生稳定、不透明的 `repo_id`。同一仓库的 Worktree 共享用户目录下按 `repo_id` 分隔的密文，独立克隆分开。凭据还需绑定获准环境、来源和测试角色。报告、会话与授权按工作树和旅程隔离，禁止传入任意 `repo_id` 指定其他仓库。
-4. 建议通过[安装脚本](../../scripts/bootstrap.sh)的 `--target <repo-root> --init-uat <journey-slug>` 调用上述初始化。成功后脚本只在 `uat-report/` 顶层写两个各 3 行的 `uat-vault.cmd` / `uat-vault.sh`，切到项目根并转发非敏感参数给固定的全局 `hmh uat`，保留退出码。目录内不放程序本体、配置、密文、密钥或登录态。Agent 直接用全局路径，不信任项目内的启动器。
+Git 项目先用 `git ls-files -- uat-report` 确认零跟踪，`git check-ignore -v -- uat-report/` 确认根 `.gitignore` 或 `.git/info/exclude` 直接忽略整个目录。用户级规则与 `uat-report/*` 不足。外部 PR 不改忽略项。报告只进 `uat-report/active/<slug>/`，旅程用小写字母、数字及连字符，Monorepo 加应用前缀。已有旅程须明确续跑或先归档。
 
-| 调用 | 唯一职责与可见结果 |
+| 调用 | 操作与脱敏回执 |
 | --- | --- |
-| `hmh uat init --journey <slug>` | 核对 Git 隔离与目录边界，准备本轮，返回状态 |
-| `hmh uat request --journey <slug>` | 请求用户为已核准的测试环境和角色授权，在本机受信界面选择 `totp` 或人工接管 |
-| `hmh uat status --journey <slug>` | 仅返回就绪、待人工、取消、超时或拒绝等枚举，不暴露字段值 |
-| `hmh uat edit --journey <slug>` | 仅用户在受信界面录入或更新，Agent 不观察、不代填 |
-| `hmh uat inject --journey <slug>` | 仅向当次已核准来源与隔离测试会话交付登录输入，`totp` 在受信端处理，禁止回传 |
-| `hmh uat wait-login --journey <slug>` | 人工接管时暂停自动化，等待登录完成，仅返回状态。用户取消或超时即停 |
-| `hmh uat redact --journey <slug>` | 在受信端内存中检查本轮证据，成功只落脱敏成品，返回安全相对路径 |
-| `hmh uat archive --journey <slug> --keyword <简短关键词>` | 复检全轮成品后移动到 `uat-report/archive/<简短关键词>-<YYYYMMDD>-<HHMMSS>/`。关键词不得含身份或路径，重名拒绝覆盖，失败保留活动目录 |
+| `hmh uat init --journey <slug>` | 返回 `initialized`、`journey`。也可从母库用 `scripts/bootstrap.sh --target <根> --init-uat <slug>` 委托。三行启动器只供用户打开 `uat edit` |
+| `hmh uat request --key <键> --desc <用途> [--type <类型>]` | 仅登记非敏感元数据，返回 `key`。可选 `password`、`text`、`token`、`cookie`、`totp` |
+| `hmh uat status` | 检查 `keys` 或失败回执的 `params.keys`，每项仅 `key`、`desc`、`status`。`missing` 和 `corrupt` 交用户补录 |
+| `hmh uat edit [--key <键> [--desc <用途>] [--type <类型>]] --origin <测试页> --cdp <本机端点> --journey <slug>` | 用户在 TTY 录入并授权，返回 `status=ready`。已有值须绑定该来源。Agent 不观察 |
+| `hmh uat inject --cdp <本机端点> --journey <slug> --key <键> <目标>` | 返回 `key`、`action`。选 `--selector <CSS或@ref>`（可加 `--submit`、`--mask-after`）、`--cookie <名>`、`--local-storage <名>` 或 `--header <头名>`。`Authorization` 和 `X-*` 仅限单次同源、禁重定向的 GET |
+| `hmh uat inject --cdp <本机端点> --journey <slug> --restore-storage` | 仅向原授权的同一隔离页恢复本轮登录状态，返回 `action=restored`。授权变化须重新登录 |
+| `hmh uat wait-login --cdp <本机端点> --journey <slug> --success-url <同源路径> [--timeout <秒>]` | TTY 等待用户接管，成功返回 `status=ready`。超时即停 |
+| `hmh uat redact <活动目录内的文本文件>` | 原地处理，返回布尔字段 `redacted` |
+| `hmh uat archive --keyword <关键词> [--journey <slug>]` | 复查后返回 `archive` 相对路径，冲突时保留活动目录 |
 
-退出码以[安装契约](../../INSTALL.md#验收助手契约)为准。`0` 只表示该命令成功。`10` 待人工，交还控制后仅可 `wait-login` 或查 `status`，禁止自动循环。`20` 取消或超时，`30` 安全拒绝，`40` 依赖或执行错误，未知码也阻断。受影响必查项未恢复均为 `BLOCKED`。
+`--json` 回执为单行，成功看 `ok=true`，失败看 `code`、`params`。按[安装契约](../../INSTALL.md#验收助手契约)处理退出码。`0` 成功，`1` 通用错误，`2` 缺凭据、非 TTY 或需人工介入，`3` 冲突需确认，`4` 防泄露或安全拦截。遇阻停止受影响的验收，禁止自动重试。
 
 ### 三道防泄露铁门
 
-1. **输入只进受信端**。不在对话、参数、环境变量、剪贴板、文件或日志中传凭据，禁读密文库、浏览器存储和登录字段。CLI 物理禁用明文输出，无显示、复制、导出、调试或原始输出开关。标准输出、错误流及异常只允许固定状态、错误码与脱敏相对路径。
+1. **输入只进受信端**。不在对话、参数、环境变量、剪贴板、文件或日志中传凭据，禁读密文库、浏览器存储和登录字段。禁止点开密码框显示明文图标。非密码框注入后禁止明文态截屏或读取 DOM `value`，也禁止读取可编辑区域的文本。
 2. **登录全程停采**。从请求授权前至确认登录结束，关闭录屏、截图、快照、DOM 读取、Console、Network、追踪与自动保存。人工接管时停止所有浏览器操作，含轮询页面。出现重定向到登录、来源变化或再次验证立即停采并重新核准。恢复时丢弃登录期缓冲，仅在确认安全的新诊断区间继续，绝不补读登录历史。
-3. **先脱敏后落盘**。只允许合成数据和白名单字段。画面、文件名、URL、诊断与报告都先在受信端内存过滤，禁止原始内容先到 Agent、磁盘、终端或外部服务。屏蔽账号、Cookie、令牌、查询串和请求体等。工具若自动存原始文件、无法暂停或缺安全采集通道，停用并标缺口。`redact` 失败禁止写入、分享与归档。
+3. **先脱敏后落盘**。只允许合成数据和白名单字段。画面、文件名、URL、诊断与报告都先在受信端内存过滤，禁止原始内容先到 Agent、磁盘、终端或外部服务。屏蔽账号、Cookie、令牌、查询串和请求体等。工具若自动存原始文件、无法暂停或缺安全采集通道，停用并标缺口。`redact` 失败禁止分享与归档。
 
 ## 工具探测与组合优先级
 

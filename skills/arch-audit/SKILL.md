@@ -1,6 +1,6 @@
 ---
 name: arch-audit
-description: 用户点名 $arch-audit 或 /arch-audit 时，对中大型项目做只读热点模块体检，按证据为耦合返工、浅模块与碎片化边界分级。报告后停止。
+description: 仅在用户点名 $arch-audit 或 /arch-audit 时，对中大型项目做只读热点模块体检，按证据为耦合返工、浅模块与碎片化边界分级。报告后停止。
 ---
 
 # 热点模块体检

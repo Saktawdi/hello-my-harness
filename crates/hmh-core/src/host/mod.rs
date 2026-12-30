@@ -1,0 +1,594 @@
+use crate::{
+    Code, Engine, Result,
+    registry::{atomic, guard, hash, is_link, name, present},
+    source::SKILLS,
+};
+use chrono::Local;
+use data_encoding::BASE64;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Component, Path, PathBuf},
+};
+use url::Url;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Host {
+    pub rule: PathBuf,
+    pub skills: PathBuf,
+    #[serde(default)]
+    pub mcp: Option<PathBuf>,
+}
+
+impl Host {
+    fn file(&self, item: &str) -> Result<PathBuf> {
+        match item {
+            "rule" => Ok(self.rule.clone()),
+            "mcp" => self.mcp.clone().ok_or(Code::ErrHostUnknown.into()),
+            _ if SKILLS.contains(&item) => Ok(self.skills.join(item)),
+            _ => Err(Code::ErrUnsafePath.into()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum Snapshot {
+    Missing,
+    Link { target: PathBuf, directory: bool },
+    File { data: String, mode: u32 },
+    Directory(BTreeMap<String, Snapshot>),
+}
+
+impl Snapshot {
+    fn file(bytes: impl AsRef<[u8]>) -> Self {
+        Self::File {
+            data: BASE64.encode(bytes.as_ref()),
+            mode: 0o600,
+        }
+    }
+    fn digest(&self) -> Result<String> {
+        Ok(hash(serde_json::to_vec(self)?))
+    }
+    fn read(path: &Path) -> Result<Self> {
+        guard(path.parent().ok_or(Code::ErrUnsafePath)?)?;
+        if !present(path)? {
+            return Ok(Self::Missing);
+        }
+        let meta = fs::symlink_metadata(path)?;
+        if meta.is_symlink() {
+            #[cfg(windows)]
+            let directory = {
+                use std::os::windows::fs::FileTypeExt;
+                meta.file_type().is_symlink_dir()
+            };
+            #[cfg(not(windows))]
+            let directory = path.is_dir();
+            return Ok(Self::Link {
+                target: fs::read_link(path)?,
+                directory,
+            });
+        }
+        if is_link(&meta) {
+            return Err(Code::ErrUnsafePath.into());
+        }
+        if meta.is_file() {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = 0o600;
+            return Ok(Self::File {
+                data: BASE64.encode(&fs::read(path)?),
+                mode,
+            });
+        }
+        if !meta.is_dir() {
+            return Err(Code::ErrUnsafePath.into());
+        }
+        let mut items = BTreeMap::new();
+        for child in fs::read_dir(path)? {
+            let child = child?;
+            let key = child
+                .file_name()
+                .into_string()
+                .map_err(|_| Code::ErrUnsafePath)?;
+            items.insert(key, Self::read(&child.path())?);
+        }
+        Ok(Self::Directory(items))
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        match self {
+            Self::Missing => (),
+            Self::File { data, mode: _mode } => {
+                atomic(
+                    path,
+                    &BASE64
+                        .decode(data.as_bytes())
+                        .map_err(|_| Code::ErrConfig)?,
+                    false,
+                )?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(*_mode & 0o777))?;
+                }
+            }
+            Self::Directory(items) => {
+                fs::create_dir(path)?;
+                for (file, snapshot) in items {
+                    if !matches!(
+                        Path::new(file).components().collect::<Vec<_>>().as_slice(),
+                        [Component::Normal(_)]
+                    ) || file.contains(['/', '\\', ':'])
+                    {
+                        return Err(Code::ErrUnsafePath.into());
+                    }
+                    snapshot.write(&path.join(file))?;
+                }
+            }
+            Self::Link {
+                target,
+                directory: _directory,
+            } => {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::{symlink_dir, symlink_file};
+                    if *_directory {
+                        symlink_dir(target, path)
+                    } else {
+                        symlink_file(target, path)
+                    }
+                    .map_err(|_| Code::ErrManualRequired)?;
+                }
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(target, path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    item: String,
+    previous: Snapshot,
+    installed: String,
+    #[serde(default)]
+    created_parents: usize,
+}
+struct Update {
+    item: String,
+    old: Snapshot,
+    new: Snapshot,
+}
+
+fn claude_frontmatter(body: &str) -> String {
+    let (rest, eol) = if let Some(rest) = body.strip_prefix("---\n") {
+        (rest, "\n")
+    } else if let Some(rest) = body.strip_prefix("---\r\n") {
+        (rest, "\r\n")
+    } else {
+        return body.to_owned();
+    };
+    let Some(end) = rest.lines().position(|line| line == "---") else {
+        return body.to_owned();
+    };
+    const FLAG: &str = "disable-model-invocation: true";
+    if let Some(line) = rest
+        .lines()
+        .take(end)
+        .find(|s| s.starts_with("disable-model-invocation:"))
+    {
+        return body.replacen(&format!("\n{line}"), &format!("\n{FLAG}"), 1);
+    }
+    format!("---{eol}{FLAG}{eol}{rest}")
+}
+
+fn projection(path: &Path, id: &str, item: &str, copy: bool) -> Result<Snapshot> {
+    let src = if item == "rule" {
+        // Serialize the same native separators that read_link returns on Windows.
+        path.join("global").join("AGENTS.global.md")
+    } else {
+        path.join("skills").join(item)
+    };
+    guard(&src)?;
+    if !copy && (id != "claude" || item == "rule") {
+        return Ok(Snapshot::Link {
+            target: src,
+            directory: item != "rule",
+        });
+    }
+    if item == "rule" {
+        return Ok(Snapshot::file(fs::read(src)?));
+    }
+    let base = Url::from_directory_path(path)
+        .map_err(|_| Code::ErrUnsafePath)?
+        .to_string()
+        .replace('(', "%28")
+        .replace(')', "%29");
+    let mut body = fs::read_to_string(src.join("SKILL.md"))?
+        .replace("(../../", &format!("({base}"))
+        .replace("(../", &format!("({base}skills/"));
+    if id == "claude" {
+        body = claude_frontmatter(&body);
+    }
+    let mut contents = BTreeMap::from([("SKILL.md".into(), Snapshot::file(body))]);
+    let yaml = src.join("agents/openai.yaml");
+    guard(&yaml)?;
+    if yaml.is_file() {
+        contents.insert(
+            "agents".into(),
+            Snapshot::Directory(BTreeMap::from([(
+                "openai.yaml".into(),
+                Snapshot::file(fs::read(yaml)?),
+            )])),
+        );
+    }
+    Ok(Snapshot::Directory(contents))
+}
+
+impl Engine {
+    pub fn hosts(&self) -> Result<BTreeMap<String, Host>> {
+        let mut hosts = BTreeMap::new();
+        for (id, rule, skills, mcp) in [
+            (
+                "codex",
+                ".codex/AGENTS.md",
+                ".agents/skills",
+                ".codex/config.toml",
+            ),
+            (
+                "claude",
+                ".claude/CLAUDE.md",
+                ".claude/skills",
+                ".claude.json",
+            ),
+            (
+                "antigravity",
+                ".gemini/GEMINI.md",
+                ".gemini/config/skills",
+                ".gemini/antigravity/mcp_config.json",
+            ),
+        ] {
+            hosts.insert(
+                id.to_string(),
+                Host {
+                    rule: self.home.join(rule),
+                    skills: self.home.join(skills),
+                    mcp: Some(self.home.join(mcp)),
+                },
+            );
+        }
+        for (id, mut host) in self.config()?.custom_hosts {
+            name(&id)?;
+            if hosts.contains_key(&id) {
+                return Err(Code::ErrConflict.into());
+            }
+            for field in [&mut host.rule, &mut host.skills]
+                .into_iter()
+                .chain(host.mcp.iter_mut())
+            {
+                let rel = field.strip_prefix("~").unwrap_or(field);
+                let path = self.home.join(rel);
+                if !path.starts_with(&self.home)
+                    || path.starts_with(&self.data)
+                    || path == self.home
+                    || path.components().any(|c| {
+                        c == Component::ParentDir || c.as_os_str().eq_ignore_ascii_case(".git")
+                    })
+                {
+                    return Err(Code::ErrUnsafePath.into());
+                }
+                *field = path;
+            }
+            if host.rule.starts_with(&host.skills)
+                || host.skills.starts_with(&host.rule)
+                || host.mcp.as_ref().is_some_and(|mcp| {
+                    mcp.starts_with(&host.rule)
+                        || host.rule.starts_with(mcp)
+                        || host.skills.starts_with(mcp)
+                        || mcp.starts_with(&host.skills)
+                })
+            {
+                return Err(Code::ErrUnsafePath.into());
+            }
+            hosts.insert(id, host);
+        }
+        Ok(hosts)
+    }
+
+    pub(crate) fn linked_to(&self, src: &Path) -> Result<bool> {
+        for h in self.hosts()?.values() {
+            for item in std::iter::once("rule").chain(SKILLS) {
+                if fs::read_link(h.file(item)?).is_ok_and(|p| p.starts_with(src)) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn get_host(&self, id: &str) -> Result<Host> {
+        self.hosts()?.remove(id).ok_or(Code::ErrHostUnknown.into())
+    }
+
+    fn install(
+        &self,
+        id: &str,
+        host: &Host,
+        updates: &[Update],
+        backup: bool,
+    ) -> Result<Option<String>> {
+        if updates.is_empty() {
+            return Ok(None);
+        }
+        let mut staged = Vec::new();
+        let mut created = Vec::new();
+        for u in updates {
+            let path = host.file(&u.item)?;
+            let parent = path.parent().ok_or(Code::ErrUnsafePath)?;
+            guard(parent)?;
+            let mut missing = 0;
+            if backup {
+                for dir in parent.ancestors() {
+                    if dir == self.home || present(dir)? {
+                        break;
+                    }
+                    missing += 1;
+                }
+            }
+            created.push(missing);
+            fs::create_dir_all(parent)?;
+            let stage = tempfile::tempdir_in(parent)?;
+            u.new.write(&stage.path().join("new"))?;
+            staged.push((path, stage));
+        }
+        let mut saved = None;
+        if backup {
+            let mut snapshots = Vec::new();
+            for (u, created_parents) in updates.iter().zip(created) {
+                snapshots.push(Saved {
+                    item: u.item.clone(),
+                    previous: u.old.clone(),
+                    installed: u.new.digest()?,
+                    created_parents,
+                });
+            }
+            let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+            let bytes = serde_json::to_vec(&snapshots)?;
+            for seq in 0..1000 {
+                let file = format!("{stamp}-{seq:03}.bak");
+                let dest = self.data.join("backups").join(id).join(&file);
+                match atomic(&dest, &bytes, false) {
+                    Ok(()) => {
+                        saved = Some(file);
+                        break;
+                    }
+                    Err(e) if e.code == Code::ErrConflict => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            if saved.is_none() {
+                return Err(Code::ErrConflict.into());
+            }
+        }
+        let mut count = 0;
+        let result = staged
+            .iter()
+            .zip(updates)
+            .try_for_each(|((path, stage), u)| -> Result<()> {
+                if Snapshot::read(path)? != u.old {
+                    return Err(Code::ErrConflict.into());
+                }
+                if u.old != Snapshot::Missing {
+                    fs::rename(path, stage.path().join("old"))?;
+                }
+                count += 1;
+                if u.new != Snapshot::Missing {
+                    fs::rename(stage.path().join("new"), path)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = result {
+            for (path, stage) in staged[..count].iter().rev() {
+                if present(path)? {
+                    fs::rename(path, stage.path().join("failed"))?;
+                }
+                if present(&stage.path().join("old"))? {
+                    fs::rename(stage.path().join("old"), path)?;
+                }
+            }
+            return Err(err);
+        }
+        Ok(saved)
+    }
+
+    fn project_host(&self, id: &str, copy: bool, replace: bool, apply: bool) -> Result<Value> {
+        let _lock = apply.then(|| self.lock()).transpose()?;
+        let host = self.get_host(id)?;
+        let source = self.config()?.source(None)?.root(self)?;
+        let mut updates = Vec::new();
+        let mut conflicts = Vec::new();
+        let mut status = BTreeMap::new();
+        for item in std::iter::once("rule").chain(SKILLS) {
+            let dest = host.file(item)?;
+            if dest.starts_with(&source) || source.starts_with(&dest) {
+                return Err(Code::ErrUnsafePath.into());
+            }
+            if item == "rule"
+                && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !is_link(&m))
+            {
+                return Err(Code::ErrConflict.into());
+            }
+            let old = Snapshot::read(&dest)?;
+            let new = projection(&source, id, item, copy)?;
+            if old == new {
+                status.insert(item, "CURRENT");
+                continue;
+            }
+            if old != Snapshot::Missing {
+                conflicts.push(item);
+                status.insert(item, "CONFLICT");
+            } else {
+                status.insert(item, "MISSING");
+            }
+            updates.push(Update {
+                item: item.into(),
+                old,
+                new,
+            });
+        }
+        if apply && !conflicts.is_empty() && !replace {
+            return Err(Code::ErrConflict.with(json!({"items":conflicts})));
+        }
+        let backup = if apply {
+            self.install(id, &host, &updates, true)?
+        } else {
+            None
+        };
+        if apply {
+            for u in &updates {
+                status.insert(&u.item, "INSTALLED");
+            }
+        }
+        Ok(json!({"host":id,"items":status,"backup":backup}))
+    }
+
+    pub fn global_sync(&self, id: &str, copy: bool, replace: bool) -> Result<Value> {
+        self.project_host(id, copy, replace, true)
+    }
+    pub fn global_status(&self, id: &str, copy: bool) -> Result<Value> {
+        self.project_host(id, copy, false, false)
+    }
+
+    pub fn global_rollback(&self, id: &str, file: Option<&str>) -> Result<Value> {
+        let _lock = self.lock()?;
+        let host = self.get_host(id)?;
+        let dir = self.data.join("backups").join(id);
+        guard(&dir)?;
+        if !dir.is_dir() {
+            return Err(Code::ErrBackupMissing.into());
+        }
+        let file = match file {
+            Some(value) => {
+                name(value)?;
+                value.to_owned()
+            }
+            None => fs::read_dir(&dir)?
+                .filter_map(|v| v.ok()?.file_name().into_string().ok())
+                .filter(|s| s.ends_with(".bak"))
+                .max()
+                .ok_or(Code::ErrBackupMissing)?,
+        };
+        let path = dir.join(&file);
+        guard(&path)?;
+        let records: Vec<Saved> = serde_json::from_slice(&fs::read(path)?)?;
+        let mut updates = Vec::new();
+        let mut cleanup = Vec::new();
+        for r in records {
+            let dest = host.file(&r.item)?;
+            let old = Snapshot::read(&dest)?;
+            if old == r.previous {
+                continue;
+            }
+            if old.digest()? != r.installed {
+                return Err(Code::ErrDriftConflict.into());
+            }
+            for dir in dest.ancestors().skip(1).take(r.created_parents) {
+                if !dir.starts_with(&self.home) || dir == self.home {
+                    return Err(Code::ErrUnsafePath.into());
+                }
+                guard(dir)?;
+                cleanup.push(dir.to_owned());
+            }
+            updates.push(Update {
+                item: r.item,
+                old,
+                new: r.previous,
+            });
+        }
+        self.install(id, &host, &updates, false)?;
+        cleanup.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in cleanup {
+            // Never remove pre-existing directories or new user content.
+            match fs::remove_dir(dir) {
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    return Err(e.into());
+                }
+                _ => (),
+            }
+        }
+        Ok(json!({"host":id,"restored":updates.len(),"backup":file}))
+    }
+
+    pub fn write_mcp(&self, id: &str, contents: &str, replace: bool) -> Result<Option<String>> {
+        let _lock = self.lock()?;
+        let host = self.get_host(id)?;
+        let path = host.file("mcp")?;
+        guard(&path)?;
+        if present(&path)? && !path.is_file() {
+            return Err(Code::ErrConflict.into());
+        }
+        crate::doctor::validate_mcp(&path, contents)?;
+        let old = Snapshot::read(&path)?;
+        let new = Snapshot::file(contents);
+        if old == new {
+            return Ok(None);
+        }
+        let existed = old != Snapshot::Missing;
+        if existed && !replace {
+            return Err(Code::ErrConflict.into());
+        }
+        self.install(
+            id,
+            &host,
+            &[Update {
+                item: "mcp".into(),
+                old,
+                new,
+            }],
+            existed,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claude_frontmatter;
+
+    #[test]
+    fn frontmatter_preserves_crlf_and_is_idempotent() {
+        for eol in ["\r\n", "\n"] {
+            let source = format!("---{eol}name: example{eol}---{eol}body");
+            let projected = claude_frontmatter(&source);
+            assert_eq!(
+                projected,
+                format!(
+                    "---{eol}disable-model-invocation: true{eol}name: example{eol}---{eol}body"
+                )
+            );
+            assert_eq!(claude_frontmatter(&projected), projected);
+            assert_eq!(
+                claude_frontmatter(&projected.replace(": true", ": false")),
+                projected
+            );
+        }
+    }
+
+    #[test]
+    fn body_dividers_and_unclosed_frontmatter_are_untouched() {
+        for source in ["body\n---\nmore\n---\n", "---\r\nunclosed", "plain"] {
+            assert_eq!(claude_frontmatter(source), source);
+        }
+    }
+}

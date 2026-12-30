@@ -1,0 +1,4 @@
+DISABLED=未启用
+LOG_PROTOTYPE=小型原型保持简洁。中大型项目或 Track 2 设计时分离业务与系统日志，统一切面、链路上下文和脱敏。
+LOG_STANDARD=分离 `business` 与 `system` 通道，统一入口切面、`request_id` / `trace_id` 透传与脱敏，探活与静态资源静默。
+VERSION_SSOT=<发布单元 → 权威清单路径与字段 → 派生文件及同步、验证命令>

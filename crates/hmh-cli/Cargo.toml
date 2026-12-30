@@ -1,0 +1,20 @@
+[package]
+name = "hmh-cli"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hmh"
+path = "src/main.rs"
+
+[dependencies]
+hmh-core = { path = "../hmh-core" }
+clap = { version = "4", features = ["derive"] }
+rpassword = "8"
+serde_json.workspace = true
+zeroize.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

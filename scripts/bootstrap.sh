@@ -19,13 +19,15 @@ Usage: bash scripts/bootstrap.sh --target DIR [--stage prototype|mvp|production]
   --link           Link the selected host's rules and skills (default: codex).
   --copy-global    Copy instead, including on Windows without symlink rights.
   --replace-global Back up conflicts before replacing them for the chosen host.
-  --init-uat       Only call the trusted global helper and install launchers.
+  --init-uat       Delegate initialization and launchers to the trusted global CLI.
+Exit: 0 success, 1 error, 2 credentials/TTY required, 3 conflict, 4 safety block.
 No packages, commits or network operations. See INSTALL.md for host details.
 HELP
 }
 
-failure=1
-die() { printf 'error: %s\n' "$*" >&2; exit "$failure"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+conflict() { printf 'conflict: %s\n' "$*" >&2; exit 3; }
+refuse() { printf 'safety: %s\n' "$*" >&2; exit 4; }
 present() { [[ -e $1 || -L $1 ]]; }
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 target='' stage='' host='' mode='' journey=''
@@ -62,7 +64,7 @@ if ((private)); then
 fi
 if [[ -n $journey ]]; then
   [[ -z $mode$stage && $openspec$force$private$public == 0000 ]] || die 'use --init-uat with --target only'
-  [[ $journey =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || die 'use a lowercase journey slug'
+  [[ $journey =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] || refuse 'use a lowercase journey slug'
 fi
 case ${stage:-prototype} in
   prototype) label=Prototype ;;
@@ -87,7 +89,8 @@ fi
 prepare_target() {
   local base=$target tail='' part ancestor
   while [[ ! -d $base ]]; do
-    [[ -z $journey && $private$public == 00 ]] || die 'need an existing Git worktree'
+    [[ -z $journey ]] || die 'UAT needs an existing target directory'
+    [[ $private$public == 00 ]] || die 'need an existing Git worktree'
     part=$(basename -- "$base")
     [[ $part != .. && $part != . && $part != / ]] || die 'check target directory'
     tail=/$part$tail
@@ -97,16 +100,16 @@ prepare_target() {
   target=$ancestor$tail
   # A Git Bash mount can give the same directory more than one path.
   while [[ -n $ancestor ]]; do
-    [[ ! $ancestor -ef $root ]] || die 'choose a project outside the harness'
+    [[ ! $ancestor -ef $root ]] || refuse 'choose a project outside the harness'
     ancestor=${ancestor%/*}
   done
   if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]]; then shopt -s nocasematch; fi
   case $target/ in
     */.git/*|*/.codex/*|*/.claude/*|*/.gemini/*|*/.agents/*|*/.hello-my-harness/*)
-      die 'choose a project outside the harness, Git metadata and host settings' ;;
+      refuse 'choose a project outside the harness, Git metadata and host settings' ;;
   esac
-  [[ $target != / && $target != "$home" ]] || die 'choose a project directory'
-  [[ -z $mode || $home != "$target/"* ]] || die 'host home must be outside the project'
+  [[ $target != / && $target != "$home" ]] || refuse 'choose a project directory'
+  [[ -z $mode || $home != "$target/"* ]] || refuse 'host home must be outside the project'
   shopt -u nocasematch
   if [[ -n $tail ]]; then mkdir -p -- "$target"; fi
 }
@@ -120,7 +123,7 @@ require_repo() {
 untracked() {
   local tracked
   tracked=$(git ls-files -- "${@%/}") && [[ -z $tracked ]] ||
-    die "cannot hide tracked paths: $*"
+    refuse "cannot hide tracked paths: $*"
 }
 
 # Ignore user-wide rules. A glob like /uat-report/* can still expose children.
@@ -138,12 +141,12 @@ ignored() {
 exclude_local() {
   local file
   file=$(git rev-parse --git-path info/exclude) || die 'cannot locate Git excludes'
-  [[ ! -L ${file%/*} && ! -L $file && ( ! -e $file || -f $file ) ]] || die 'unsafe Git exclude path'
+  [[ ! -L ${file%/*} && ! -L $file && ( ! -e $file || -f $file ) ]] || refuse 'unsafe Git exclude path'
   mkdir -p -- "${file%/*}"
   if [[ ! -f $file ]] || ! grep -Fxq -- "/$1" "$file"; then
     printf '\n/%s\n' "$1" >> "$file"
   fi
-  ignored "$1" || die "local exclusion ineffective: $1"
+  ignored "$1" || refuse "local exclusion ineffective: $1"
 }
 
 # Only use known project paths. Do not parse or execute the project's own config.
@@ -151,9 +154,9 @@ probe() {
   local path found=''
   for path in "$@"; do
     present "$path" || continue
-    [[ $path != *[[:cntrl:]]* && $path != *'`'* ]] || die 'check unusual slot name manually'
+    [[ $path != *[[:cntrl:]]* && $path != *'`'* ]] || refuse 'check unusual slot name manually'
     if [[ -n $found ]]; then
-      [[ $path -ef $found ]] || die "resolve conflicting assets first: $found and $path"
+      [[ $path -ef $found ]] || conflict "resolve conflicting assets first: $found and $path"
     else
       found=$path
     fi
@@ -164,13 +167,11 @@ probe() {
 
 render() {
   if [[ $1 != "$root/templates/AGENTS.md" ]]; then cat -- "$1"; return; fi
-  local line logging='小型原型保持简洁。中大型项目或 Track 2 设计时分离业务与系统日志，统一切面、链路上下文和脱敏。'
-  if [[ $label != Prototype ]]; then
-    logging='分离 `business` 与 `system` 通道，统一入口切面、`request_id` / `trace_id` 透传与脱敏，探活与静态资源静默。'
-  fi
+  local line
   while IFS= read -r line || [[ -n $line ]]; do
     line=${line//'{{STAGE}}'/$label}
     line=${line//'{{LOGGING}}'/$logging}
+    line=${line//'{{VERSION_SSOT}}'/$version_ssot}
     line=${line//'{{SPEC}}'/$spec}
     line=${line//'{{ARCH}}'/$arch}
     line=${line//'{{LESSONS}}'/$lessons}
@@ -195,6 +196,17 @@ seed() {
 
 seed_project() {
   local spec arch lessons changelog create_spec=0 path
+  local key value disabled='' logging='' version_ssot=''
+  # Read data literally. Never source template text as shell commands.
+  while IFS='=' read -r key value || [[ -n $key ]]; do
+    case $key in
+      DISABLED) disabled=$value ;;
+      LOG_PROTOTYPE) if [[ $label == Prototype ]]; then logging=$value; fi ;;
+      LOG_STANDARD) if [[ $label != Prototype ]]; then logging=$value; fi ;;
+      VERSION_SSOT) version_ssot=$value ;;
+    esac
+  done < "$root/templates/project.defaults"
+  [[ -n $disabled && -n $logging && -n $version_ssot ]] || die 'incomplete template defaults'
   local -a exclusions=()
   shopt -s nullglob nocaseglob
   shopt -u patsub_replacement 2>/dev/null || true
@@ -207,8 +219,8 @@ seed_project() {
   done
   if [[ -z $spec && $openspec == 1 ]]; then spec=openspec/; create_spec=1; fi
   if [[ -z $arch && $label != Prototype ]]; then arch=ARCHITECTURE.md; fi
-  spec=${spec:-未启用}
-  arch=${arch:-未启用}
+  spec=${spec:-$disabled}
+  arch=${arch:-$disabled}
   lessons=${lessons:-LESSONS.md}
   changelog=${changelog:-CHANGELOG.md}
 
@@ -282,18 +294,18 @@ install_one() {
     fi
     if [[ ! -L $dest ]]; then
       if [[ $kind == rule ]]; then
-        [[ -f $dest ]] || die "unexpected rule path: $dest"
+        [[ -f $dest ]] || conflict "unexpected rule path: $dest"
         if [[ $method == copy ]] && cmp -s "$src" "$dest"; then printf 'keep  %s\n' "$dest"; return; fi
       else
-        [[ -d $dest && -f $dest/SKILL.md ]] || die "unexpected skill path: $dest"
+        [[ -d $dest && -f $dest/SKILL.md ]] || conflict "unexpected skill path: $dest"
         if [[ $method == copy ]] && cmp -s "$dest/SKILL.md" <(project_skill "$src") &&
-          cmp -s "$dest/agents/openai.yaml" "$src/agents/openai.yaml"; then
+          [[ -f "$dest/agents/openai.yaml" ]] && cmp -s "$dest/agents/openai.yaml" "$src/agents/openai.yaml"; then
           printf 'keep  %s\n' "$dest"
           return
         fi
       fi
     fi
-    ! present "$backup" || die "backup exists: $backup"
+    ! present "$backup" || conflict "backup exists: $backup"
   fi
   tmp=$(mktemp -d "$parent/.install.XXXXXXXX")
   if [[ $method == link ]]; then
@@ -310,7 +322,7 @@ install_one() {
     cp -- "$src/agents/openai.yaml" "$tmp/new/agents/openai.yaml"
   fi
   if present "$dest"; then
-    ((replace)) && ! present "$backup" || die "conflict: $dest"
+    ((replace)) && ! present "$backup" || conflict "$dest"
     mv -n -- "$dest" "$backup"
     ! present "$dest" && present "$backup" || die "backup failed: $dest"
     backed_up=1
@@ -330,7 +342,7 @@ install_global() {
   local path skill stamp
   stamp=$(date +%Y%m%d-%H%M%S)
   for path in "${rule%/*}" "${skills%%/*}" "${skills%/*}" "$skills"; do
-    [[ ! -L $home/$path ]] || die "check host directory link: $path"
+    [[ ! -L $home/$path ]] || refuse "check host directory link: $path"
   done
   mkdir -p -- "$home/${rule%/*}" "$home/$skills"
   install_one "$root/global/AGENTS.global.md" "$home/$rule" rule
@@ -339,70 +351,17 @@ install_global() {
   done
 }
 
-# hmh uat init/request/status/edit/inject/wait-login/redact/archive are external.
-# Only init is delegated. The helper derives repo_id from git rev-parse --git-common-dir.
-check_report() {
-  local path ext
-  require_repo
-  untracked uat-report/
-  ignored uat-report/ || die 'ignore /uat-report/ in .gitignore or info/exclude first'
-  for path in uat-report uat-report/active "uat-report/active/$journey" uat-report/archive; do
-    [[ ! -L $path && ( ! -e $path || -d $path ) ]] || die 'unsafe UAT directory'
-  done
-  for ext in cmd sh; do
-    path=uat-report/uat-vault.$ext
-    if present "$path"; then
-      [[ -f $path && ! -L $path ]] && cmp -s "$path" <(launcher "$ext") ||
-        die 'unexpected UAT launcher, inspect before continuing'
-    fi
-  done
-}
-
-launcher() {
-  case $1 in
-    sh) cat <<'SH'
-#!/bin/sh
-cd -P -- "$(dirname -- "$0")/.." || exit 40
-exec "$HOME/.hello-my-harness/bin/hmh" uat "$@"
-SH
-      ;;
-    cmd) cat <<'CMD'
-@echo off
-cd /d "%~dp0.." || exit /b 40
-"%USERPROFILE%\.hello-my-harness\bin\hmh.exe" uat %*
-CMD
-      ;;
-  esac
-}
-
+# The CLI owns the safety checks, launchers and redacted receipts.
 init_uat() {
-  local failure=30 cli="$home/.hello-my-harness/bin/hmh" code=0 ext file
-  check_report
+  local cli="$home/.hello-my-harness/bin/hmh" code=0
   if [[ $OSTYPE == msys* || $OSTYPE == cygwin* ]] && [[ -f $cli.exe ]]; then cli+=.exe; fi
-  [[ -f $cli && -x $cli ]] || die_missing_helper
-  # Never forward helper output, even on failure. No credentials in argv or logs.
-  "$cli" uat init --journey "$journey" </dev/null >/dev/null 2>&1 || code=$?
+  [[ -f $cli && -x $cli ]] || die 'trusted hmh unavailable'
+  "$cli" uat init --cwd "$target" --journey "$journey" </dev/null || code=$?
   case $code in
-    0) ;;
-    10) printf 'uat: manual action required\n' >&2; exit 10 ;;
-    20) printf 'uat: cancelled or timed out\n' >&2; exit 20 ;;
-    30) die 'UAT safety check refused' ;;
-    40) die_missing_helper ;;
-    *) printf 'uat: unknown result, blocked\n' >&2; exit 40 ;;
+    0|1|2|3|4) return "$code" ;;
+    *) die 'unexpected hmh exit code' ;;
   esac
-  check_report
-  [[ -d uat-report/active/$journey ]] || die_missing_helper
-  failure=40
-  for ext in cmd sh; do
-    file=uat-report/uat-vault.$ext
-    if ! present "$file"; then
-      (set -C; launcher "$ext" > "$file") || die 'cannot create launcher'
-      if [[ $ext == sh ]]; then chmod u+x "$file" || die 'cannot enable launcher'; fi
-    fi
-  done
-  printf 'uat: initialized\n'
 }
-die_missing_helper() { printf 'uat: helper unavailable or initialization failed\n' >&2; exit 40; }
 
 if [[ -n $target ]]; then
   prepare_target
