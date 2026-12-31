@@ -18,7 +18,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tungstenite::Message;
 use zeroize::Zeroizing;
@@ -590,14 +590,25 @@ fn authorization_child_process() {
     let profile = std::env::var_os("HMH_LOCK_TEST_PROFILE").unwrap();
     let engine = Engine::new(profile.into());
     for index in 0..8 {
-        engine
-            .uat_authorization_request(
+        let started = Instant::now();
+        loop {
+            match engine.uat_authorization_request(
                 Path::new(&root),
                 "login",
                 &format!("https://site-{index}.example.invalid"),
                 "http://127.0.0.1:9222",
-            )
-            .unwrap();
+            ) {
+                Ok(_) => break,
+                // Each API call bounds its lock wait; retry contention, never drift or data errors.
+                Err(error)
+                    if error.code == Code::ErrConflict
+                        && started.elapsed() < Duration::from_secs(10) =>
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("authorization request failed: {error:?}"),
+            }
+        }
     }
 }
 
