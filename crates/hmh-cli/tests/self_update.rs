@@ -151,13 +151,15 @@ fn main() -> ExitCode {
         invoke(&exe, &pinned, "v0.0.1", "", 0, 1)["update_available"],
         false
     );
-    for (sums, requests) in [
-        (format!("{ABC}  {asset}.bak\n"), 2),
-        (format!("{}  {asset}\n", "0".repeat(64)), 3),
-        (valid.repeat(2), 2),
+    // An unsigned source cannot replace the executable even when its own digest matches.
+    // Signed installation is covered inside the core with a private, test-only key seam.
+    for sums in [
+        valid.clone(),
+        valid.repeat(2),
+        format!("{}  {asset}\n", "0".repeat(64)),
     ] {
-        let result = invoke(&exe, &["--yes"], newer, &sums, 4, requests);
-        assert_eq!(result["code"], "ERR_CHECKSUM");
+        let result = invoke(&exe, &["--yes"], newer, &sums, 4, 1);
+        assert_eq!(result["code"], "ERR_SIGNATURE");
         assert_eq!(fs::metadata(&exe).unwrap().len(), original);
         assert_eq!(fs::read_dir(&home_path).unwrap().count(), 1);
     }
@@ -166,26 +168,11 @@ fn main() -> ExitCode {
         &["--version", current, "--yes"],
         current,
         &valid,
-        0,
-        3,
+        4,
+        1,
     );
-    assert_eq!(result["status"], "updated");
-    assert_eq!(fs::read(&exe).unwrap(), b"abc");
-    #[cfg(windows)]
-    {
-        assert_eq!(fs::metadata(&old).unwrap().len(), original);
-        assert!(!home_path.join("hmh.exe.new").exists());
-        hmh_core::update::cleanup_old_binary(&exe);
-        assert!(!old.exists());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            fs::metadata(&exe).unwrap().permissions().mode() & 0o7777,
-            0o755
-        );
-    }
+    assert_eq!(result["code"], "ERR_SIGNATURE");
+    assert_eq!(fs::metadata(&exe).unwrap().len(), original);
     assert_eq!(fs::read_dir(&home_path).unwrap().count(), 1);
     ExitCode::SUCCESS
 }

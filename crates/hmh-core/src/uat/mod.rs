@@ -1,3 +1,5 @@
+mod authorization;
+mod backup;
 mod cdp;
 mod vault;
 use crate::{
@@ -7,6 +9,7 @@ use crate::{
     },
     source::git,
 };
+pub use authorization::{Authorization, AuthorizationState};
 pub use cdp::{Destination, Injection, validate_cdp_endpoint};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
@@ -53,6 +56,17 @@ pub struct Request {
     pub desc: String,
     #[serde(rename = "type")]
     pub kind: Kind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+}
+
+/// Human-reviewed metadata changes. Credential values never leave the core.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeyUpdate {
+    pub kind: Option<Kind>,
+    pub origin: Option<String>,
+    pub clear_origin: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,11 +76,13 @@ pub struct Status {
     pub status: Readiness,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Readiness {
     Missing,
     Ready,
     Corrupt,
+    TypeMismatch,
+    OriginMismatch,
 }
 
 type Schema = BTreeMap<String, Request>;
@@ -77,10 +93,12 @@ fn readiness(fields: Schema, vault: &Vault) -> Vec<Status> {
         .map(|(key, req)| {
             let status = match vault.record(&key) {
                 Err(_) => Readiness::Missing,
-                Ok(record) if record.kind == req.kind && vault.open(&key).is_ok() => {
-                    Readiness::Ready
+                Ok(_) if vault.open(&key).is_err() => Readiness::Corrupt,
+                Ok(record) if record.kind != req.kind => Readiness::TypeMismatch,
+                Ok(record) if req.origin.is_some() && req.origin != record.origin => {
+                    Readiness::OriginMismatch
                 }
-                Ok(_) => Readiness::Corrupt,
+                Ok(_) => Readiness::Ready,
             };
             Status {
                 key,
@@ -98,36 +116,39 @@ struct Repo {
     vault: PathBuf,
 }
 
-fn location(cwd: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+fn location(cwd: &Path) -> Result<(PathBuf, PathBuf)> {
     let cwd = canonical(cwd)?;
-    match git::text(&cwd, &["rev-parse", "--show-toplevel"]) {
-        Ok(top) => {
-            let root = canonical(Path::new(&top))?;
-            let common = git::text(&root, &["rev-parse", "--git-common-dir"])?;
-            if common.is_empty() {
-                return Err(Code::ErrNotRepository.into());
-            }
-            let dir = root.join(common);
-            Ok((root, Some(dir)))
+    let top = git::text(&cwd, &["rev-parse", "--show-toplevel"]).map_err(|e| {
+        if e.code == Code::ErrGit {
+            Code::ErrNotRepository.into()
+        } else {
+            e
         }
-        Err(e) if e.params["exit"] == 128 && cwd.is_dir() => {
-            // Broken, bare and inaccessible repositories must not bypass Git checks.
-            for dir in cwd.ancestors() {
-                if present(&dir.join(".git"))?
-                    || (present(&dir.join("HEAD"))? && present(&dir.join("objects"))?)
-                {
-                    return Err(Code::ErrNotRepository.into());
-                }
-            }
-            Ok((cwd, None))
-        }
-        Err(e) => Err(e),
+    })?;
+    let root = canonical(Path::new(&top))?;
+    let common = git::text(
+        &root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    if common.is_empty() {
+        return Err(Code::ErrNotRepository.into());
     }
+    let common = canonical(&root.join(common))?;
+    Ok((root, common))
+}
+
+/// Resolve every UAT operation to the current worktree's Git root.
+pub fn repository_root(cwd: &Path) -> Result<PathBuf> {
+    Ok(location(cwd)?.0)
+}
+
+/// Return only the approved scheme/host/port, without path, query or fragment.
+pub fn normalize_origin(value: &str) -> Result<String> {
+    cdp::origin(value)
 }
 
 pub fn repo_id(cwd: &Path) -> Result<String> {
-    let (root, common) = location(cwd)?;
-    path_id(common.as_deref().unwrap_or(&root))
+    path_id(&location(cwd)?.1)
 }
 
 fn journey_name(s: &str) -> Result<()> {
@@ -182,6 +203,9 @@ fn validate_request(key: &str, r: &Request) -> Result<()> {
         || crate::doctor::sensitive(key)
     {
         return Err(Code::ErrSecretInput.into());
+    }
+    if let Some(origin) = &r.origin {
+        cdp::origin(origin)?;
     }
     Ok(())
 }
@@ -245,6 +269,10 @@ impl Repo {
     }
     fn scope(&self, slug: &str) -> Result<String> {
         self.journey(slug)?;
+        self.scope_id(slug)
+    }
+    fn scope_id(&self, slug: &str) -> Result<String> {
+        journey_name(slug)?;
         Ok(hash(format!("{}\n{slug}", path_id(&self.root)?)))
     }
 }
@@ -328,12 +356,10 @@ fn review_dir(dir: &Path, secrets: &[(String, Zeroizing<Vec<u8>>)]) -> Result<()
 impl Engine {
     fn uat_repo(&self, cwd: &Path) -> Result<Repo> {
         let (root, common) = location(cwd)?;
-        if common.is_some() {
-            if git::tracked(&root, "uat-report")? {
-                return Err(Code::ErrUatTracked.into());
-            }
-            git::require_report_ignored(&root)?;
+        if git::tracked(&root, "uat-report")? {
+            return Err(Code::ErrUatTracked.into());
         }
+        git::require_report_ignored(&root)?;
         let report = under(&root, "uat-report")?;
         for dir in ["active", "archive"] {
             let p = under(&report, dir)?;
@@ -341,7 +367,7 @@ impl Engine {
                 return Err(Code::ErrUnsafePath.into());
             }
         }
-        let id = path_id(common.as_deref().unwrap_or(&root))?;
+        let id = path_id(&common)?;
         let vault = self.data.join("vault").join(&id);
         guard(&vault)?;
         Ok(Repo {
@@ -397,20 +423,19 @@ impl Engine {
         Ok(json!({"journey":journey,"initialized":true}))
     }
 
-    pub fn uat_request(&self, cwd: &Path, key: &str, request: Request) -> Result<()> {
+    pub fn uat_request(&self, cwd: &Path, key: &str, mut request: Request) -> Result<()> {
         validate_request(key, &request)?;
+        request.origin = request.origin.as_deref().map(cdp::origin).transpose()?;
         let repo = self.uat_repo(cwd)?;
         let _lock = self.lock()?;
         let mut fields = repo.schema()?;
-        if fields.get(key).is_some_and(|old| old.kind != request.kind) {
-            return Err(Code::ErrConflict.into());
-        }
         fields.insert(key.into(), request);
         save(&repo.schema_path(), &fields)
     }
 
     pub fn uat_status(&self, cwd: &Path) -> Result<Vec<Status>> {
         let repo = self.uat_repo(cwd)?;
+        let _lock = self.lock()?;
         let fields = repo.schema()?;
         let vault = Vault::load(&repo, false).map_err(|mut e| {
             let status = if e.code == Code::ErrVaultIntegrity {
@@ -467,8 +492,8 @@ impl Engine {
         }
         let repo = self.uat_repo(cwd)?;
         let _lock = self.lock()?;
-        let mut schema = repo.schema()?;
-        let request = field
+        let (mut schema, before) = repo.read_schema()?;
+        let mut request = field
             .or_else(|| schema.get(key).cloned())
             .ok_or(Code::ErrArguments)?;
         validate_request(key, &request)?;
@@ -478,18 +503,81 @@ impl Engine {
         if request.kind == Kind::Totp {
             vault::totp(value.as_bytes(), 0)?;
         }
-        let origin = origin.map(cdp::origin).transpose()?;
         let mut vault = Vault::load(&repo, true)?;
-        vault.store(key, request.kind, origin, value.as_bytes())?;
+        let origin = origin
+            .map(cdp::origin)
+            .transpose()?
+            .or(request.origin.clone())
+            .or_else(|| vault.record(key).ok().and_then(|r| r.origin.clone()));
+        request.origin = origin.clone();
+        vault.insert(key, request.kind, origin, value.as_bytes())?;
         drop(value);
         schema.insert(key.into(), request);
-        save(&repo.schema_path(), &schema)
+        transaction(
+            &[
+                vault.change()?,
+                Change {
+                    path: repo.schema_path(),
+                    before,
+                    after: Some(serde_json::to_vec_pretty(&schema)?),
+                },
+            ],
+            || Ok(()),
+        )
+    }
+
+    pub fn uat_key_update(&self, cwd: &Path, key: &str, change: KeyUpdate) -> Result<()> {
+        check_key(key)?;
+        if change.origin.is_some() && change.clear_origin
+            || change.kind.is_none() && change.origin.is_none() && !change.clear_origin
+        {
+            return Err(Code::ErrArguments.into());
+        }
+        let repo = self.uat_repo(cwd)?;
+        let _lock = self.lock()?;
+        let mut vault = Vault::load(&repo, false)?;
+        let record = vault.record(key)?;
+        let kind = change.kind.unwrap_or(record.kind);
+        let origin = if change.clear_origin {
+            None
+        } else {
+            change
+                .origin
+                .as_deref()
+                .map(cdp::origin)
+                .transpose()?
+                .or(record.origin.clone())
+        };
+        let value = vault.open(key)?;
+        if kind == Kind::Totp {
+            vault::totp(&value, 0)?;
+        }
+        vault.insert(key, kind, origin.clone(), &value)?;
+        let (mut schema, before) = repo.read_schema()?;
+        let request = schema.entry(key.to_owned()).or_insert_with(|| Request {
+            desc: key.to_owned(),
+            kind,
+            origin: None,
+        });
+        request.kind = kind;
+        request.origin = origin;
+        transaction(
+            &[
+                vault.change()?,
+                Change {
+                    path: repo.schema_path(),
+                    before,
+                    after: Some(serde_json::to_vec_pretty(&schema)?),
+                },
+            ],
+            || Ok(()),
+        )
     }
 
     pub fn uat_redact(&self, cwd: &Path, file: &Path) -> Result<Value> {
         let repo = self.uat_repo(cwd)?;
         let _lock = self.lock()?;
-        let path = canonical(cwd)?.join(file);
+        let path = repo.root.join(file);
         guard(&path)?;
         if !path.starts_with(repo.report.join("active"))
             || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
@@ -535,7 +623,8 @@ impl Engine {
         if present(&dest)? {
             return Err(Code::ErrConflict.into());
         }
-        fs::rename(src, dest)?;
+        let (_, changes) = authorization::revocation_changes(&repo, None, Some(slug))?;
+        transaction(&changes, || Ok(fs::rename(src, dest)?))?;
         Ok(json!({"archive":format!("uat-report/{relative}")}))
     }
 }

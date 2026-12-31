@@ -28,11 +28,11 @@
 
 从 [最新发行版](https://github.com/Saktawdi/hello-my-harness/releases/latest) 下载对应平台的单文件和同版 `SHA256SUMS`。按[校验与安装命令](./INSTALL.md#获取-cli)核对原始文件名和 SHA-256，再改名放到隔离目录。安装 CLI 不绑定母库、不改宿主规则。只做浏览器验收也可以到此为止。
 
-首次安装也可以直接复制下面对应平台的一键命令。它只接受 HTTPS，下载同一 `v0.1.3` 发行版的原始资产和 `SHA256SUMS`，要求摘要中恰好有一条完整匹配，再写入受信目录。目标文件已存在或是链接时命令会停止。
+首次安装也可以直接复制下面对应平台的一键命令。它只接受 HTTPS，下载同一 `v0.1.4` 发行版的原始资产和 `SHA256SUMS`，要求摘要中恰好有一条完整匹配，再写入受信目录。目标文件已存在或是链接时命令会停止。
 
 ```bash
 set -euo pipefail
-version=v0.1.3; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
+version=v0.1.4; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
 case "$(uname -s)-$(uname -m)" in Linux-x86_64) asset=hmh-x86_64-unknown-linux-gnu; hash_cmd=sha256sum;; Darwin-arm64) asset=hmh-aarch64-apple-darwin; hash_cmd=shasum;; *) echo 'unsupported platform' >&2; exit 1;; esac
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/$asset" -o "$tmp/$asset"
@@ -44,7 +44,7 @@ bin="$HOME/.hello-my-harness/bin"; mkdir -p "$bin"; test ! -e "$bin/hmh" && test
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$version = 'v0.1.3'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
+$version = 'v0.1.4'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("hmh-" + [guid]::NewGuid()); New-Item -ItemType Directory -Path $tmp | Out-Null
 try { Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset); Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS'); $rows = @(Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { if ($_ -match '^(?<hash>[0-9a-fA-F]{64})[ \t]+[* ]?(?<name>[^ \t]+)\s*$' -and $Matches.name -ceq $asset) { $Matches.hash } }); if ($rows.Count -ne 1 -or ((Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash -ine $rows[0])) { throw 'SHA-256 mismatch' }; $bin = Join-Path $HOME '.hello-my-harness\bin'; New-Item -ItemType Directory -Path $bin -Force | Out-Null; $dest = Join-Path $bin 'hmh.exe'; if ($null -ne (Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue)) { throw "destination exists: $dest" }; Copy-Item -LiteralPath (Join-Path $tmp $asset) -Destination $dest; & $dest --version } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 ```
@@ -83,6 +83,8 @@ rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line=
 | `hmh self-update [--yes]` | 确认版本和当前程序路径后更新。非交互终端需加 `--yes` |
 
 两种命令都可加 `--version <vX.Y.Z>`。指定版本可重装或降级。替换前始终按原始文件名核对同版 `SHA256SUMS`。Windows 会将旧程序暂存为 `hmh.exe.old`，下次启动时自动尝试清理，`--check` 除外。详见[在线升级](./INSTALL.md#在线升级-cli)。
+
+`v0.1.4` 起，自动替换先验证内嵌 Ed25519 公钥签署的 `SHA256SUMS.minisig` 及发行版本，再核对 SHA-256。缺公钥、缺签名或验签失败均返回 `ERR_SIGNATURE`（4），不降级为仅信任同源摘要。v0.1.3 用户应先人工安装受信的 v0.1.4。配置方式见[发布签名](./docs/release.md)，项目更新与 UAT 授权/备份接口见 [API 说明](./docs/uat-api.md)。上方 v0.1.4 下载命令在该版本发布后可用。
 
 ### 2. 可选同步全局规则与六个技能
 
@@ -148,11 +150,11 @@ INSTALL.md        安装、冲突处理、回退与自动化参考
 
 [安装指南](./INSTALL.md)涵盖脚本参数、项目初始化、冲突处理、回滚和自动化接口。另可查阅[变更工作流](./docs/change-workflow.md)与 [Codex 配置示例](./config/codex.config.toml.example)。
 
-在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。自更新接口位于 `hmh_core::update`。以下示例在 `v0.1.3` 标签发布后可用。
+在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。自更新接口位于 `hmh_core::update`。以下示例在 `v0.1.4` 标签发布后可用。
 
 ```toml
 [dependencies]
-hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.3" }
+hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.4" }
 ```
 
 ## 开源协议

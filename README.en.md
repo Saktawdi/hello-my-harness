@@ -28,11 +28,11 @@ Switch assistants without maintaining three copies of your rules. Keep review, a
 
 Download the platform binary and the matching `SHA256SUMS` file from the [latest release](https://github.com/Saktawdi/hello-my-harness/releases/latest). Use the [checksum and installation commands](./INSTALL.en.md#get-the-cli) before renaming the file. Installing the CLI leaves host rules and skills untouched. You can use browser UAT without syncing a host.
 
-For a first install, copy the block for your platform below. It uses HTTPS, downloads the original asset and `SHA256SUMS` from the same `v0.1.3` release, requires exactly one matching checksum entry, and writes only to the trusted directory. It stops when the destination already exists or is a link.
+For a first install, copy the block for your platform below. It uses HTTPS, downloads the original asset and `SHA256SUMS` from the same `v0.1.4` release, requires exactly one matching checksum entry, and writes only to the trusted directory. It stops when the destination already exists or is a link.
 
 ```bash
 set -euo pipefail
-version=v0.1.3; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
+version=v0.1.4; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
 case "$(uname -s)-$(uname -m)" in Linux-x86_64) asset=hmh-x86_64-unknown-linux-gnu; hash_cmd=sha256sum;; Darwin-arm64) asset=hmh-aarch64-apple-darwin; hash_cmd=shasum;; *) echo 'unsupported platform' >&2; exit 1;; esac
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/$asset" -o "$tmp/$asset"
@@ -44,7 +44,7 @@ bin="$HOME/.hello-my-harness/bin"; mkdir -p "$bin"; test ! -e "$bin/hmh" && test
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$version = 'v0.1.3'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
+$version = 'v0.1.4'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("hmh-" + [guid]::NewGuid()); New-Item -ItemType Directory -Path $tmp | Out-Null
 try { Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset); Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS'); $rows = @(Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { if ($_ -match '^(?<hash>[0-9a-fA-F]{64})[ \t]+[* ]?(?<name>[^ \t]+)\s*$' -and $Matches.name -ceq $asset) { $Matches.hash } }); if ($rows.Count -ne 1 -or ((Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash -ine $rows[0])) { throw 'SHA-256 mismatch' }; $bin = Join-Path $HOME '.hello-my-harness\bin'; New-Item -ItemType Directory -Path $bin -Force | Out-Null; $dest = Join-Path $bin 'hmh.exe'; if ($null -ne (Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue)) { throw "destination exists: $dest" }; Copy-Item -LiteralPath (Join-Path $tmp $asset) -Destination $dest; & $dest --version } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 ```
@@ -83,6 +83,8 @@ Starting with `v0.1.3`, `hmh` checks for CLI updates only when you run `hmh self
 | `hmh self-update [--yes]` | Review the versions and executable path before updating. Non-interactive installs require `--yes`. |
 
 Both forms accept `--version <vX.Y.Z>`. Pinning a version allows a reinstall or downgrade. Every install verifies the original asset name and hash against `SHA256SUMS` from the same release. Windows saves the old binary as `hmh.exe.old` and tries to remove it on the next launch, except during `--check`. See [Update the CLI](./INSTALL.en.md#update-the-cli).
+
+Starting with `v0.1.4`, replacement first verifies `SHA256SUMS.minisig` using the embedded Ed25519 public key and its release binding, then checks SHA-256. Missing keys or signatures and failed verification return `ERR_SIGNATURE` (4), with no checksum-only fallback. Users of v0.1.3 should first install a trusted v0.1.4 manually. See the [signing guide](./docs/release.md) and [project/UAT API reference](./docs/uat-api.md). The v0.1.4 download examples become usable after that release is published.
 
 ### 2. Optionally sync global rules and six skills
 
@@ -148,11 +150,11 @@ INSTALL.md        Installation, conflicts, rollback, and automation
 
 The [installation guide](./INSTALL.md) covers script options, project setup, conflicts, rollback, and automation. See also the [change workflow](./docs/change-workflow.md) and [sample Codex configuration](./config/codex.config.toml.example). These references are in Chinese.
 
-To use [hmh-core](./crates/hmh-core/) from another Rust project, pin a published Git tag in `Cargo.toml` and start with `hmh_core::Engine`. The update API lives in `hmh_core::update`. This example works once the `v0.1.3` tag is available.
+To use [hmh-core](./crates/hmh-core/) from another Rust project, pin a published Git tag in `Cargo.toml` and start with `hmh_core::Engine`. The update API lives in `hmh_core::update`. This example works once the `v0.1.4` tag is available.
 
 ```toml
 [dependencies]
-hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.3" }
+hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.4" }
 ```
 
 ## License

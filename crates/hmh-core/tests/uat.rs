@@ -16,6 +16,15 @@ fn fixture() -> (tempfile::TempDir, Engine, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("plain");
     fs::create_dir(&root).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q", "--template="])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(root.join(".gitignore"), "/uat-report/\n").unwrap();
     fs::create_dir(dir.path().join("profile")).unwrap();
     let engine = Engine::new(dir.path().join("profile"));
     let vault = engine
@@ -30,6 +39,7 @@ fn request(desc: &str) -> Request {
     Request {
         kind: Kind::Text,
         desc: desc.to_owned(),
+        origin: None,
     }
 }
 

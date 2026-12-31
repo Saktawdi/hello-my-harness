@@ -34,7 +34,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 检查或更新当前 hmh，替换前强制核对同版 SHA256SUMS。
+    /// 检查或更新当前 hmh，替换前强制验证发布签名和 SHA256SUMS。
     SelfUpdate(SelfUpdate),
     /// 管理本地直连目录和远程 Git 镜像。
     #[command(subcommand)]
@@ -164,8 +164,28 @@ enum Stage {
     Production,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ProjectMode {
+    New,
+    Existing,
+    LocalOnly,
+    Guest,
+}
+
 #[derive(Subcommand)]
 enum Project {
+    /// 仅更新注册表元数据；受管文档仍经 upgrade 更新。
+    Update {
+        path: Option<PathBuf>,
+        #[arg(long)]
+        stage: Option<Stage>,
+        #[arg(long)]
+        mode: Option<ProjectMode>,
+        #[arg(long, conflicts_with = "clear_version_ssot")]
+        version_ssot: Option<String>,
+        #[arg(long)]
+        clear_version_ssot: bool,
+    },
     /// 默认接入新项目。--existing 复用原有文档，--local-only 排除新增文件，--guest 仅探测。
     Init {
         path: Option<PathBuf>,
@@ -224,7 +244,7 @@ impl From<Field> for uat::Kind {
 
 #[derive(Subcommand)]
 enum Uat {
-    /// Git 项目须直接忽略 uat-report/。非 Git 目录以 --cwd 为根。
+    /// 自动解析至 Git 工作树根；仓库须直接忽略 uat-report/。
     Init {
         #[arg(long)]
         journey: Option<String>,
@@ -237,12 +257,36 @@ enum Uat {
         desc: String,
         #[arg(long = "type", default_value = "password")]
         kind: Field,
+        #[arg(long)]
+        origin: Option<String>,
     },
+    /// 人工确认后变更类型或来源，不重新输入或显示已存明文。
+    KeyUpdate {
+        #[arg(long)]
+        key: String,
+        #[arg(long = "type")]
+        kind: Option<Field>,
+        #[arg(long, conflicts_with = "clear_origin")]
+        origin: Option<String>,
+        #[arg(long)]
+        clear_origin: bool,
+    },
+    /// 隐藏录入口令并生成加密备份，文件不得已存在。
+    Export { file: PathBuf },
+    /// 隐藏录入口令并恢复加密备份；覆盖同名 Key 须显式确认。
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 站点授权提案、人工审批、生效列表和历史。
+    #[command(subcommand)]
+    Authorization(AuthorizationCommand),
     /// 只报告各键状态和用途。缺项返回 2，损坏返回 4。
     Status,
     /// 隐藏输入。用 --origin 和 --cdp 为指定旅程授权隔离测试页。
     #[command(
-        after_help = "浏览器验收先执行 init --journey <名称>，再在终端执行 edit --journey <名称> --origin <测试页地址> --cdp <本机端点>。已有值可用 --key 重新录入并绑定来源。"
+        after_help = "所有 UAT 调用均应传 Git 根目录 --cwd。先 init --journey <名称>，再由用户 edit 录入缺项。已有值改类型或来源用 key-update，免重输明文；站点审批用 authorization approve。"
     )]
     Edit {
         #[arg(long)]
@@ -305,6 +349,37 @@ enum Uat {
         journey: Option<String>,
         #[arg(long)]
         keyword: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthorizationCommand {
+    Request {
+        #[arg(long, default_value = "default")]
+        journey: String,
+        #[arg(long)]
+        origin: String,
+        #[arg(long)]
+        cdp: String,
+    },
+    List {
+        #[arg(long)]
+        journey: Option<String>,
+        #[arg(long, conflicts_with = "active")]
+        pending: bool,
+        #[arg(long)]
+        active: bool,
+    },
+    Approve {
+        id: String,
+        #[arg(long)]
+        start_url: Option<String>,
+    },
+    Revoke {
+        #[arg(long, required_unless_present = "journey", conflicts_with = "journey")]
+        id: Option<String>,
+        #[arg(long)]
+        journey: Option<String>,
     },
 }
 
@@ -384,6 +459,28 @@ fn source_command(e: &Engine, cwd: &Path, op: Source) -> Result<Value> {
 fn project_command(e: &Engine, cwd: &Path, op: Project) -> Result<Value> {
     let resolve = |path: Option<PathBuf>| path.map_or_else(|| cwd.to_owned(), |p| cwd.join(p));
     match op {
+        Project::Update {
+            path,
+            stage,
+            mode,
+            version_ssot,
+            clear_version_ssot,
+        } => {
+            let stage = stage.map(|s| match s {
+                Stage::Prototype => project::Stage::Prototype,
+                Stage::Mvp => project::Stage::Mvp,
+                Stage::Production => project::Stage::Production,
+            });
+            let mode = mode.map(|m| match m {
+                ProjectMode::New => project::Mode::New,
+                ProjectMode::Existing => project::Mode::Existing,
+                ProjectMode::LocalOnly => project::Mode::LocalOnly,
+                ProjectMode::Guest => project::Mode::Guest,
+            });
+            Ok(
+                json!({"project":e.project_update(&resolve(path), project::Update { stage, mode, version_ssot, clear_version_ssot, expected: None })?}),
+            )
+        }
         Project::Init {
             path,
             stage,
@@ -434,6 +531,62 @@ fn approved(input: &str) -> bool {
     input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes")
 }
 
+fn confirm_action(message: &str) -> Result<()> {
+    tty()?;
+    let mut err = io::stderr().lock();
+    write!(err, "{message} [yes/no] > ")?;
+    err.flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    if !approved(&answer) {
+        return Err(Code::ErrManualRequired.into());
+    }
+    Ok(())
+}
+
+fn authorization_command(e: &Engine, cwd: &Path, op: AuthorizationCommand) -> Result<Value> {
+    match op {
+        AuthorizationCommand::Request {
+            journey,
+            origin,
+            cdp,
+        } => Ok(json!({"request":e.uat_authorization_request(cwd, &journey, &origin, &cdp)?})),
+        AuthorizationCommand::List {
+            journey,
+            pending,
+            active,
+        } => {
+            let items: Vec<_> = e
+                .uat_authorizations(cwd, journey.as_deref())?
+                .into_iter()
+                .filter(|item| {
+                    (!pending || item.state == uat::AuthorizationState::Pending)
+                        && (!active || item.state == uat::AuthorizationState::Approved)
+                })
+                .collect();
+            Ok(json!({"authorizations":items}))
+        }
+        AuthorizationCommand::Approve { id, start_url } => {
+            tty()?;
+            let item = e
+                .uat_authorizations(cwd, None)?
+                .into_iter()
+                .find(|item| item.id == id)
+                .ok_or(Code::ErrArguments)?;
+            confirm_action(&format!(
+                "Approve isolated UAT {}",
+                json!({"journey":item.journey,"origin":item.origin,"cdp":item.cdp})
+            ))?;
+            Ok(
+                json!({"authorization":e.uat_authorization_approve(cwd, &item, start_url.as_deref())?}),
+            )
+        }
+        AuthorizationCommand::Revoke { id, journey } => Ok(
+            json!({"revoked":e.uat_authorization_revoke(cwd, id.as_deref(), journey.as_deref())?}),
+        ),
+    }
+}
+
 fn self_update_command(args: SelfUpdate, exe: &Path, origin: Option<&str>) -> Result<Value> {
     let release =
         update::check_self_update(env!("CARGO_PKG_VERSION"), args.version.as_deref(), origin)?;
@@ -476,15 +629,68 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
         }
         _ => (),
     }
+    let root = uat::repository_root(cwd).map_err(|mut error| {
+        if matches!(&op, Uat::Status) {
+            error.params["keys"] = json!([]);
+        }
+        error
+    })?;
+    let cwd = root.as_path();
     match op {
+        Uat::KeyUpdate {
+            key,
+            kind,
+            origin,
+            clear_origin,
+        } => {
+            uat::check_key(&key)?;
+            let origin = origin.as_deref().map(uat::normalize_origin).transpose()?;
+            let kind: Option<uat::Kind> = kind.map(Into::into);
+            confirm_action(&format!(
+                "Update stored key metadata {}",
+                json!({"key":key,"type":kind,"origin":origin,"clear_origin":clear_origin})
+            ))?;
+            e.uat_key_update(
+                cwd,
+                &key,
+                uat::KeyUpdate {
+                    kind,
+                    origin,
+                    clear_origin,
+                },
+            )?;
+            Ok(json!({"key":key,"status":"ready"}))
+        }
+        Uat::Export { file } => {
+            let password = hidden("Backup passphrase (12+ bytes)")?;
+            if *password != *hidden("Repeat backup passphrase")? {
+                return Err(Code::ErrSecretFormat.into());
+            }
+            e.uat_export(cwd, &cwd.join(file), password)
+        }
+        Uat::Import { file, replace } => {
+            confirm_action(if replace {
+                "Import backup and replace conflicting keys in this repository"
+            } else {
+                "Import backup into this repository"
+            })?;
+            e.uat_import(cwd, &cwd.join(file), hidden("Backup passphrase")?, replace)
+        }
+        Uat::Authorization(op) => authorization_command(e, cwd, op),
         Uat::Init { journey } => e.uat_init(cwd, journey.as_deref()),
-        Uat::Request { key, desc, kind } => {
+        Uat::Request {
+            key,
+            desc,
+            kind,
+            origin,
+        } => {
             e.uat_request(
                 cwd,
                 &key,
                 uat::Request {
                     desc,
                     kind: kind.into(),
+                    origin,
                 },
             )?;
             Ok(json!({"key":key}))
@@ -496,7 +702,7 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
                 }
                 err
             })?;
-            let missing = keys.iter().any(|s| s.status == uat::Readiness::Missing);
+            let missing = keys.iter().any(|s| s.status != uat::Readiness::Ready);
             let corrupt = keys.iter().any(|s| s.status == uat::Readiness::Corrupt);
             let report = json!({"keys":keys});
             if corrupt {
@@ -539,6 +745,7 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
                         Some(uat::Request {
                             desc: desc.unwrap_or_else(|| key.clone()),
                             kind: kind.unwrap_or(Field::Password).into(),
+                            origin: origin.clone(),
                         })
                     } else {
                         None
@@ -730,6 +937,13 @@ fn explanation(code: Code) -> (&'static str, &'static [&'static str]) {
                 "从官方发行页重新下载，校验通过前不要运行。",
             ],
         ),
+        ErrSignature => (
+            "发布签名缺失、无效或没有内嵌受信公钥。",
+            &[
+                "查看 params.reason。",
+                "使用已固定发布公钥的受信构建；签名失败时禁止自动替换。",
+            ],
+        ),
         ErrUatNotGitignored => (
             "UAT 报告目录未被 Git 忽略。",
             &["在仓库 .gitignore 中加入 /uat-report/。"],
@@ -848,7 +1062,7 @@ fn status(code: Code) -> u8 {
         ErrConflict | ErrAmbiguousSlot | ErrDriftConflict | ErrSourceInUse | ErrActiveJourney => 3,
         ErrUatNotGitignored | ErrUatTracked | ErrUnsafePath | ErrSecretInput
         | ErrVaultIntegrity | ErrReadOnly | ErrPreflight | ErrOrigin | ErrRedaction
-        | ErrSecretFormat | ErrBudget | ErrChecksum => 4,
+        | ErrSecretFormat | ErrBudget | ErrChecksum | ErrSignature => 4,
         _ => 1,
     }
 }
@@ -869,11 +1083,18 @@ fn event(command: &Command) -> (&'static str, bool) {
             matches!(
                 v,
                 Project::Init { guest: false, .. }
+                    | Project::Update { .. }
                     | Project::Upgrade { .. }
                     | Project::Eject { .. }
             ),
         ),
-        Command::Uat(v) => ("uat", !matches!(v, Uat::Status)),
+        Command::Uat(v) => (
+            "uat",
+            !matches!(
+                v,
+                Uat::Status | Uat::Authorization(AuthorizationCommand::List { .. })
+            ),
+        ),
         Command::Doctor => ("doctor", false),
         Command::Preflight => ("preflight", false),
         Command::Explain { .. } => ("explain", false),

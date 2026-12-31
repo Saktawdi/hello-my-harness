@@ -1,5 +1,6 @@
 //! Explicit CLI updates. Only a checked release can be passed to the installer.
 use crate::{Code, Result, registry};
+use minisign_verify::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -21,6 +22,37 @@ pub fn cleanup_old_binary(_: &Path) {}
 const API: &str = "https://api.github.com/repos/Saktawdi/hello-my-harness/releases";
 const DOWNLOADS: &str = "https://github.com/Saktawdi/hello-my-harness/releases/download";
 const SUMS: &str = "SHA256SUMS";
+const SIGNATURE: &str = "SHA256SUMS.minisig";
+// Trust is established by the builder, never by release metadata or runtime input.
+const PUBLIC_KEY: Option<&str> = option_env!("HMH_RELEASE_PUBLIC_KEY");
+
+fn signature_error(reason: &str) -> crate::Error {
+    Code::ErrSignature.with(serde_json::json!({"reason":reason}))
+}
+
+fn public_key(value: Option<&str>) -> Result<PublicKey> {
+    let value = value
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| signature_error("PUBLIC_KEY_MISSING"))?;
+    let raw = data_encoding::BASE64
+        .decode(value.as_bytes())
+        .map_err(|_| signature_error("PUBLIC_KEY_INVALID"))?;
+    if raw.len() != 42 || &raw[..2] != b"Ed" {
+        return Err(signature_error("PUBLIC_KEY_INVALID"));
+    }
+    PublicKey::from_base64(value).map_err(|_| signature_error("PUBLIC_KEY_INVALID"))
+}
+
+fn verify_manifest(key: &PublicKey, bytes: &[u8], signature: &str, release: &str) -> Result<()> {
+    let signature =
+        Signature::decode(signature).map_err(|_| signature_error("SIGNATURE_INVALID"))?;
+    key.verify(bytes, &signature, false)
+        .map_err(|_| signature_error("SIGNATURE_INVALID"))?;
+    if signature.trusted_comment() != format!("hmh-release:{release}") {
+        return Err(signature_error("RELEASE_MISMATCH"));
+    }
+    Ok(())
+}
 
 pub fn platform_asset() -> Result<&'static str> {
     asset_for(std::env::consts::OS, std::env::consts::ARCH)
@@ -64,6 +96,8 @@ pub struct UpdateCheck {
     asset: &'static str,
     download_url: String,
     checksum_url: String,
+    signature_url: Option<String>,
+    pub trusted_key_configured: bool,
     #[serde(skip)]
     local: bool,
 }
@@ -172,6 +206,12 @@ pub fn check_self_update(
         asset,
         download_url: release.asset_url(&downloads, asset)?,
         checksum_url: release.asset_url(&downloads, SUMS)?,
+        signature_url: if release.assets.iter().any(|a| a.name == SIGNATURE) {
+            Some(release.asset_url(&downloads, SIGNATURE)?)
+        } else {
+            None
+        },
+        trusted_key_configured: PUBLIC_KEY.is_some_and(|key| !key.is_empty()),
         local: test_origin.is_some(),
     })
 }
@@ -226,12 +266,25 @@ fn guard_target(exe: &Path) -> Result<()> {
 /// Install exactly the release that the caller presented for confirmation.
 /// Both temporary files live beside the executable and are dropped on any failure.
 pub fn apply_self_update(check: &UpdateCheck, exe: &Path) -> Result<()> {
+    apply_with_key(check, exe, &public_key(PUBLIC_KEY)?)
+}
+
+fn apply_with_key(check: &UpdateCheck, exe: &Path, key: &PublicKey) -> Result<()> {
     guard_target(exe)?;
+    let signature_url = check
+        .signature_url
+        .as_deref()
+        .ok_or_else(|| signature_error("SIGNATURE_MISSING"))?;
     let dir = exe.parent().ok_or(Code::ErrUnsafePath)?;
     let client = agent(check.local);
     let mut sums = download(&client, &check.checksum_url, dir, 64 << 10)?;
     let mut bytes = Vec::new();
     sums.read_to_end(&mut bytes)?;
+    let mut signature = String::new();
+    download(&client, signature_url, dir, 16 << 10)?
+        .read_to_string(&mut signature)
+        .map_err(|_| signature_error("SIGNATURE_INVALID"))?;
+    verify_manifest(key, &bytes, &signature, &check.latest)?;
     let expected = checksum(
         std::str::from_utf8(&bytes).map_err(|_| Code::ErrChecksum)?,
         check.asset,

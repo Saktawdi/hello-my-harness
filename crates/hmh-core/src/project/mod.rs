@@ -64,6 +64,18 @@ pub struct Project {
     pub extensions: BTreeMap<String, Value>,
 }
 
+/// Registry-only patch. Pass the last observed project in `expected` to reject stale UI edits.
+/// Managed documents and exclusion rules remain governed by the existing upgrade workflow.
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Update {
+    pub stage: Option<Stage>,
+    pub mode: Option<Mode>,
+    pub version_ssot: Option<String>,
+    pub clear_version_ssot: bool,
+    pub expected: Option<Project>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Drift {
@@ -257,6 +269,66 @@ impl Project {
 }
 
 impl Engine {
+    pub fn project_update(&self, path: &Path, update: Update) -> Result<Project> {
+        if update.version_ssot.is_some() && update.clear_version_ssot
+            || update.stage.is_none()
+                && update.mode.is_none()
+                && update.version_ssot.is_none()
+                && !update.clear_version_ssot
+            || update.version_ssot.as_ref().is_some_and(|s| {
+                s.trim().is_empty()
+                    || s.contains(['`', '\r', '\n'])
+                    || s.len() > 256
+                    || crate::doctor::sensitive(s)
+            })
+        {
+            return Err(Code::ErrArguments.into());
+        }
+        let path = canonical(path)?;
+        let _lock = self.lock()?;
+        let registry_path = self.data.join("projects.json");
+        guard(&registry_path)?;
+        let before = if present(&registry_path)? {
+            Some(fs::read(&registry_path)?)
+        } else {
+            None
+        };
+        let mut registry = self.projects()?;
+        let project = registry
+            .projects
+            .iter_mut()
+            .find(|project| project.path == path)
+            .ok_or(Code::ErrProjectMissing)?;
+        if update
+            .expected
+            .as_ref()
+            .is_some_and(|expected| expected != project)
+        {
+            return Err(Code::ErrDriftConflict.with(json!({"reason":"PROJECT_CHANGED"})));
+        }
+        if let Some(stage) = update.stage {
+            project.stage = stage;
+        }
+        if let Some(mode) = update.mode {
+            project.mode = mode;
+        }
+        if update.clear_version_ssot {
+            project.version_ssot = None;
+        } else if let Some(ssot) = update.version_ssot {
+            project.version_ssot = Some(ssot);
+        }
+        let result = project.clone();
+        transaction(
+            &[Change {
+                path: registry_path,
+                before,
+                after: Some(serde_json::to_vec_pretty(&registry)?),
+            }],
+            || Ok(()),
+        )?;
+        Ok(result)
+    }
+
     pub(crate) fn current_instruction_budget(&self, path: &Path) -> Result<Budget> {
         let root = git::root(path).unwrap_or_else(|_| path.to_owned());
         let (limit, fallbacks) = self.instruction_settings();

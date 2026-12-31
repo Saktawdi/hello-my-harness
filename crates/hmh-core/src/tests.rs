@@ -337,20 +337,19 @@ fn local_only_drift_upgrade_and_eject_restore_exclude_exactly() {
 }
 
 #[test]
-fn plain_directories_use_canonical_identity_and_broken_git_cannot_fall_back() {
+fn uat_requires_git_and_normalizes_subdirectories_to_the_worktree_root() {
     let l = Lab::new();
     let plain = l.repo.with_file_name("plain");
     fs::create_dir(&plain).unwrap();
     assert_eq!(
-        uat::repo_id(&plain.join(".")).unwrap(),
-        registry::path_id(&plain).unwrap()
+        uat::repo_id(&plain).unwrap_err().code,
+        Code::ErrNotRepository
     );
-    assert_ne!(
-        uat::repo_id(&plain).unwrap(),
-        uat::repo_id(&l.repo).unwrap()
+    assert_eq!(
+        l.engine.uat_init(&plain, Some("demo")).unwrap_err().code,
+        Code::ErrNotRepository
     );
-    l.engine.uat_init(&plain, Some("demo")).unwrap();
-    assert!(plain.join("uat-report/active/demo").is_dir());
+    assert!(!plain.join("uat-report").exists());
     fs::write(plain.join(".git"), "gitdir: absent\n").unwrap();
     assert_eq!(
         l.engine.uat_init(&plain, None).unwrap_err().code,
@@ -366,6 +365,62 @@ fn plain_directories_use_canonical_identity_and_broken_git_cannot_fall_back() {
         l.engine.uat_init(&nested, None).unwrap_err().code,
         Code::ErrUatNotGitignored
     );
+    fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
+    l.engine.uat_init(&nested, Some("nested")).unwrap();
+    assert!(l.repo.join("uat-report/active/nested").is_dir());
+    assert!(!nested.join("uat-report").exists());
+}
+
+#[test]
+fn project_update_preserves_files_extensions_and_rejects_stale_edits() {
+    let l = Lab::new();
+    l.source();
+    l.engine.project_init(&l.repo, Init::default()).unwrap();
+    let before = l.engine.projects().unwrap().projects[0].clone();
+    let agents = fs::read(l.repo.join("AGENTS.md")).unwrap();
+    let updated = l
+        .engine
+        .project_update(
+            &l.repo,
+            project::Update {
+                stage: Some(Stage::Production),
+                mode: Some(Mode::Existing),
+                version_ssot: Some("Cargo.toml workspace.package.version".into()),
+                expected: Some(before.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.stage, Stage::Production);
+    assert_eq!(updated.mode, Mode::Existing);
+    assert_eq!(updated.managed, before.managed);
+    assert_eq!(fs::read(l.repo.join("AGENTS.md")).unwrap(), agents);
+    assert_eq!(
+        l.engine
+            .project_update(
+                &l.repo,
+                project::Update {
+                    stage: Some(Stage::Mvp),
+                    expected: Some(before),
+                    ..Default::default()
+                }
+            )
+            .unwrap_err()
+            .code,
+        Code::ErrDriftConflict
+    );
+    let cleared = l
+        .engine
+        .project_update(
+            &l.repo,
+            project::Update {
+                clear_version_ssot: true,
+                expected: Some(updated),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cleared.version_ssot, None);
 }
 
 #[test]
@@ -458,6 +513,7 @@ fn uat_gate_schema_launchers_redaction_and_archive() {
             uat::Request {
                 kind: uat::Kind::Text,
                 desc: "test user".into(),
+                origin: None,
             },
         )
         .unwrap();

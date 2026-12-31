@@ -70,6 +70,7 @@ define_codes! {
     ErrSourceInUse,
     ErrUnsafePath,
     ErrChecksum,
+    ErrSignature,
     ErrUatNotGitignored,
     ErrUatTracked,
     ErrVaultIntegrity,

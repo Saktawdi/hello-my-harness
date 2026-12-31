@@ -18,15 +18,27 @@ description: 仅在用户点名 $browser-uat 或 /browser-uat 时，用隔离浏
 1. **确认工作树和隔离环境**。外部 PR 客场零写入，不改忽略项，不生成报告或启动器。改在获准的自有验收副本运行。不能隔离或安全留证时标 `BLOCKED`。
 2. **查找受信 CLI**。先查 `PATH`（Unix `command -v hmh`，Windows `where.exe hmh`，排除当前目录的同名程序），再查 `~/.hello-my-harness/bin/hmh` 或 `%USERPROFILE%\.hello-my-harness\bin\hmh.exe`。核对来源、实际路径和 `hmh --version`。下文 `hmh` 代表核实过的绝对路径。禁止执行仓库提供的同名程序。
 3. **未装 CLI 时按登录需求处理**。免登录页面可走无凭据 UAT，在下方忽略检查通过后手工创建唯一的 `uat-report/active/<slug>/`，只用合成数据。人工复核脱敏和归档，注明未执行 CLI 检查。有登录或凭据需求时暂停该旅程，给出[获取 CLI](../../INSTALL.md#获取-cli)指引。只需安装 CLI，无须同步宿主。严禁让用户在聊天里贴明文。
-4. **核对忽略规则**。在项目根运行 `git ls-files -- uat-report`，须无输出。再运行 `git -c core.excludesFile= check-ignore -v -- uat-report/`，须命中根 `.gitignore` 或 worktree 对应 `.git/info/exclude` 对整个目录的直接规则。空配置值会跨平台禁用用户级排除文件，避免把用户设置当作项目保护。用户级忽略、否定规则和 `uat-report/*` 均无效。仅在自有仓获准且缺规则时执行一行 `printf '\n/uat-report/\n' >> .gitignore`（PowerShell 用 `Add-Content -LiteralPath .gitignore -Value ([Environment]::NewLine + "/uat-report/")`），再重查两项。非 Git 目录只在确认未损坏 Git 元数据后以 `--cwd` 为根。
+4. **核对 Git 根目录与忽略规则**。用 `git rev-parse --show-toplevel` 确认当前工作树根。调用任何 `hmh uat` 系列命令时，**必须始终显式传 `--cwd "<root>"`，禁止传应用子目录、临时子目录或报告目录**。核心会将仓库内子目录解析到根，但 Agent 不得依赖该兜底。非 Git 目录返回 `ERR_NOT_REPOSITORY`，停止该旅程。在根运行 `git ls-files -- uat-report`，须无输出。再运行 `git -c core.excludesFile= check-ignore -v -- uat-report/`，须命中根 `.gitignore` 或 worktree 对应 `.git/info/exclude` 对整个目录的直接规则。空配置值跨平台禁用用户级排除文件，避免把用户设置当作项目保护。用户级忽略、否定规则和 `uat-report/*` 均无效。仅在自有仓获准且缺规则时执行一行 `printf '\n/uat-report/\n' >> .gitignore`（PowerShell 用 `Add-Content -LiteralPath .gitignore -Value ([Environment]::NewLine + "/uat-report/")`），再重查两项。
 
 旅程名用 1–80 位小写 ASCII 字母、数字和分隔用的单个连字符，避开系统保留名。Monorepo 加应用前缀。已有活动目录须明确续跑或先归档，冲突看 `params.journeys`。非目录杂文件不计入旅程。证据只进 `uat-report/active/<slug>/`。
 
 ## 从声明到授权
 
-`hmh uat init --journey <slug>` 后，用 `request` 逐项登记。`uat-report/uat-secrets.schema.json` 仅存键名、用途与类型，严禁写入值。`uat-vault.sh` 和 `uat-vault.cmd` 只打开终端编辑密钥，不能授权浏览器。旧版或被改写的启动器会触发退出码 `3`，先报告 `params.item`，人工核对、备份移开后再初始化。Agent 直接调用受信 CLI。
+`hmh uat init --cwd "<root>" --journey <slug>` 后，**先探明注入方式与目标 `origin`，再发起 `uat request`**。来源只保留协议、主机与端口，禁止带账号、查询串或片段。类型由注入目标决定，API Key 的业务名称不决定类型：
 
-执行 `hmh uat status --cwd "<root>" --json`。`ready` 只表示值可用。已通过启动器录入但未绑定来源的键，用户须带 `--key <key>` 和下方全部授权参数重新录入。`corrupt` 对应退出码 `4`、`ERR_VAULT_INTEGRITY`（`ErrVaultIntegrity`），立即暂停并交用户核查，不自动覆盖或重建。`KEYRING_MISSING` 表示已有密文缺少系统密钥环条目，须先恢复原条目，再复查状态，不能用重录代替恢复。
+| 注入目标 | 必须使用的 Key 类型 |
+| --- | --- |
+| `--selector`：表单 `<input>`、`textarea`、可编辑区域，包括输入 API Key / 密钥 | `password`、`text`；动态验证码种子用 `totp` |
+| `--header` 或 `--local-storage` | `token`；禁止用于表单输入 |
+| `--cookie` | `cookie`；禁止用于其他目标 |
+
+例如 `hmh uat request --cwd "<root>" --key API_KEY --desc "test form key" --type password --origin "https://uat.example.invalid"`。**改变类型或来源必须重新发送 `uat request`**，让提案元数据与预期注入一致；不要删除同名 Key 后要求用户重输。`uat-report/uat-secrets.schema.json` 仅存键名、用途、类型与预期来源，严禁写入值。`uat-vault.sh` 和 `uat-vault.cmd` 只打开终端编辑密钥，不能授权浏览器。旧版或被改写的启动器会触发退出码 `3`，先报告 `params.item`，人工核对、备份移开后再初始化。Agent 直接调用受信 CLI。
+
+执行 `hmh uat status --cwd "<root>" --json`。`ready` 只表示值可用。`type_mismatch` / `origin_mismatch` 对应退出 `2`，交用户在终端运行 `hmh uat key-update --cwd "<root>" --key <key> --type <type> --origin "<origin>"`，确认后在核心内重加密，无须重新输入明文。未绑定来源也用此命令补绑。`corrupt` 对应退出码 `4`、`ERR_VAULT_INTEGRITY`（`ErrVaultIntegrity`），立即暂停并交用户核查，不自动覆盖或重建。`KEYRING_MISSING` 表示已有密文缺少系统密钥环条目，须恢复原条目或由用户用口令加密备份执行 `uat import`，不能用重录代替恢复。
+
+Agent 可用 `hmh uat authorization request --cwd "<root>" --journey "<slug>" --origin "<origin>" --cdp "<endpoint>"` 提案。`uat inject` 缺少授权时也会自动入队，读取 `params.request_id` 后交用户在本地终端执行 `hmh uat authorization approve --cwd "<root>" <id>`；Agent 禁止代批。用户核对旅程、来源和 CDP 后批准，一小时内可在这些元数据与同一隔离页范围内自主重复注入。新审批替换该工作树同旅程的旧授权。用 `authorization list --pending` 查看队列，`list --active` 查看生效列表，省略筛选看历史；`authorization revoke --id <id>` 或 `--journey <slug>` 吊销，所有调用仍必须带根目录 `--cwd`。
+
+`ERR_ORIGIN` 只依据脱敏的 `params.reason` 诊断：`KEY_ORIGIN_UNBOUND` 为 Key 未绑来源，`KEY_REQUEST_ORIGIN_MISMATCH` 为存储来源与提案不一致，`KEY_AUTHORIZATION_ORIGIN_MISMATCH` 为 Key 与授权页来源不一致，`PAGE_ORIGIN_CHANGED` 为页面跳转偏离，`AUTHORIZATION_EXPIRED` 为已过期，`CDP_MISMATCH` 为端点偏离，`KEY_DESTINATION_MISMATCH` 为类型与注入目标不匹配。禁止为排障读取密文、明文或浏览器存储。
 
 ### 退出码 2 的四步交接
 
@@ -38,17 +50,19 @@ description: 仅在用户点名 $browser-uat 或 /browser-uat 时，用隔离浏
    ```
 
 3. 暂停等待用户明确确认。交接期间停止一切浏览器操作和采集，不读取输入、页面或登录历史。
-4. 用户确认后，在同一项目根重跑 `hmh uat status --json`。只有全部所需项 `ready` 且本次授权有效，才在授权页继续。仍有缺项、来源不符或授权过期则停下交接。
+4. 用户确认后，重跑 `hmh uat status --cwd "<root>" --json`，并用 `hmh uat authorization list --cwd "<root>" --active --json` 核对。只有全部所需项 `ready` 且本次授权有效，才在授权页继续。仍有缺项、来源不符或授权过期则停下交接。
 
 ## 命令与回执
 
-所有命令可加 `--cwd <root>`、`--json` 和 `--diagnostics`。`--json` 单行输出，成功看 `ok=true`，失败看 `code` 和 `params`。`edit`、`inject`、`wait-login` 的 `--journey` 可省，默认 `default`，对应目录须先初始化。浏览器授权限定当前工作树、旅程、隔离页和来源，有效期一小时。
+所有命令**必须加 `--cwd "<root>"`**；下表为简洁省略这一共同必填项。可加 `--json` 和 `--diagnostics`。`--json` 单行输出，成功看 `ok=true`，失败看 `code` 和 `params`。`edit`、`inject`、`wait-login` 的 `--journey` 可省，默认 `default`，对应目录须先初始化。浏览器授权限定当前工作树、旅程、隔离页、CDP 和来源，有效期一小时。
 
 | 调用 | 操作与脱敏回执 |
 | --- | --- |
 | `hmh uat init [--journey <slug>]` | 返回 `initialized`、`journey`。省略旅程只初始化公共目录和启动器。也可从母库用 `scripts/bootstrap.sh --target <root> --init-uat <slug>` 委托给固定安装路径的 CLI |
-| `hmh uat request --key <key> --desc <用途> [--type <类型>]` | 返回 `key`。键名为 1–80 位 ASCII 字母、数字、`_`、`.` 或 `-`。类型可选 `password`（默认）、`text`、`token`、`cookie`、`totp` |
-| `hmh uat status` | 成功和失败均可读 `keys`，失败兼容 `params.keys`。缺项退出 `2`，损坏优先退出 `4` |
+| `hmh uat request --key <key> --desc <用途> --type <类型> --origin <origin>` | 返回 `key`。键名为 1–80 位 ASCII 字母、数字、`_`、`.` 或 `-`。按上表选类型并声明预期来源；元数据改变必须重发 |
+| `hmh uat key-update --key <key> [--type <类型>] [--origin <origin> \| --clear-origin]` | 用户在 TTY 确认；变更同名 Key 的元数据并重加密，不输出或重输值 |
+| `hmh uat export <文件>` / `hmh uat import <文件> [--replace]` | 仅由用户在本地 TTY 隐藏输入备份口令。导出始终加密，导入默认整批拒绝冲突；`--replace` 仍须确认。换机重新绑定仓库，授权和登录态不随备份迁移 |
+| `hmh uat status` | 成功和失败均可读 `keys`，失败兼容 `params.keys`。缺项或元数据不匹配退出 `2`，损坏优先退出 `4` |
 | `hmh uat edit [--key <key> [--desc <用途>] [--type <类型>]] [--origin <url> [--cdp <endpoint>]] [--journey <slug>]` | 需要 TTY。省略键时编辑未就绪项。`--desc`、`--type` 依赖 `--key`，`--cdp` 依赖 `--origin`。浏览器授权同时提供来源、端点和目标旅程。返回 `status=ready` |
 | `hmh uat inject --cdp <endpoint> --key <key> [--journey <slug>] <目标>` | 目标四选一。`--selector <CSS或@ref>` 唯一匹配可编辑的 `input`、`textarea` 或 `contenteditable`，仅此模式可加 `--submit`、`--mask-after`。另有 `--cookie <名>`、`--local-storage <名>`、`--header <头名>`。`Authorization` 和 `X-*` 仅限单次同源、禁重定向的 GET。返回 `key`、`action` |
 | `hmh uat inject --cdp <endpoint> --restore-storage [--journey <slug>]` | 与键和其他目标互斥。仅在同一有效授权的隔离页恢复本轮登录状态，返回 `action=restored`。授权变化须重新登录 |

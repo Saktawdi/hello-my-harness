@@ -5,6 +5,18 @@ use std::{
     process::{Command, Stdio},
 };
 
+fn uat_repository(dir: &Path) {
+    assert!(
+        Command::new("git")
+            .args(["init", "-q", "--template="])
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(dir.join(".gitignore"), "/uat-report/\n").unwrap();
+}
+
 fn run(home: &Path, dir: &Path, args: &[&str], code: i32) -> Value {
     run_with_format(home, dir, args, code, true)
 }
@@ -64,6 +76,7 @@ fn explain_is_case_insensitive_read_only_and_separates_command_and_error_status(
 #[test]
 fn non_tty_and_cli_guardrails() {
     let temp = tempfile::tempdir().unwrap();
+    uat_repository(temp.path());
     let call = |args: &[&str], code| run(temp.path(), temp.path(), args, code);
     assert_eq!(call(&["uat", "edit"], 2)["code"], "ERR_TTY_REQUIRED");
     let remote = "http://192.168.1.2:9222";
@@ -131,6 +144,7 @@ fn non_tty_and_cli_guardrails() {
 #[test]
 fn edit_and_request_reject_the_same_invalid_keys_before_prompting() {
     let temp = tempfile::tempdir().unwrap();
+    uat_repository(temp.path());
     let call = |args: &[&str], code| run(temp.path(), temp.path(), args, code);
     for key in ["", "bad/key", "@internal", &"x".repeat(81)] {
         for args in [
@@ -153,6 +167,7 @@ fn status_has_stable_keys_on_success_missing_and_corrupt() {
     let dir = tmp.path().join("project");
     fs::create_dir(&home).unwrap();
     fs::create_dir(&dir).unwrap();
+    uat_repository(&dir);
     let call = |args: &[&str], code| run(&home, &dir, args, code);
     assert_eq!(call(&["uat", "status"], 0)["keys"], serde_json::json!([]));
     call(&["uat", "request", "--key", "A", "--desc", "fixture"], 0);
@@ -170,6 +185,86 @@ fn status_has_stable_keys_on_success_missing_and_corrupt() {
     assert_eq!(corrupt["keys"][0]["status"], "corrupt");
 }
 
+#[test]
+fn uat_queue_root_normalization_and_new_manual_commands_have_stable_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("profile");
+    fs::create_dir(&home).unwrap();
+    let repo = tmp.path().join("repo");
+    let child = repo.join("temporary");
+    fs::create_dir_all(&child).unwrap();
+    uat_repository(&repo);
+    let call = |args: &[&str], code| run(&home, &child, args, code);
+    call(&["uat", "init", "--journey", "login"], 0);
+    assert!(repo.join("uat-report/active/login").is_dir());
+    assert!(!child.join("uat-report").exists());
+    call(
+        &[
+            "uat",
+            "request",
+            "--key",
+            "API_KEY",
+            "--desc",
+            "test form key",
+            "--origin",
+            "https://uat.example.invalid",
+        ],
+        0,
+    );
+    let pending = call(
+        &[
+            "uat",
+            "authorization",
+            "request",
+            "--journey",
+            "login",
+            "--origin",
+            "https://uat.example.invalid/path?probe=bad-arg-probe",
+            "--cdp",
+            "http://127.0.0.1:9222",
+        ],
+        0,
+    );
+    assert_eq!(pending["request"]["origin"], "https://uat.example.invalid");
+    let id = pending["request"]["id"].as_str().unwrap();
+    assert_eq!(
+        call(&["uat", "authorization", "list", "--pending"], 0)["authorizations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for args in [
+        vec!["uat", "authorization", "approve", id],
+        vec![
+            "uat",
+            "key-update",
+            "--key",
+            "API_KEY",
+            "--type",
+            "password",
+        ],
+        vec!["uat", "export", "backup.hmh"],
+        vec!["uat", "import", "backup.hmh", "--replace"],
+    ] {
+        assert_eq!(call(&args, 2)["code"], "ERR_TTY_REQUIRED");
+    }
+    assert_eq!(
+        call(&["uat", "authorization", "revoke", "--id", id], 0)["revoked"],
+        1
+    );
+    assert_eq!(
+        call(&["uat", "authorization", "list", "--active"], 0)["authorizations"],
+        serde_json::json!([])
+    );
+    let plain = tmp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    let error = run(&home, &plain, &["uat", "status"], 1);
+    assert_eq!(error["code"], "ERR_NOT_REPOSITORY");
+    assert_eq!(error["keys"], serde_json::json!([]));
+    assert!(!repo.join("backup.hmh").exists());
+}
+
 #[cfg(any(unix, windows))]
 #[test]
 fn launcher_prefers_path_falls_back_and_ignores_project_shadow() {
@@ -181,6 +276,7 @@ fn launcher_prefers_path_falls_back_and_ignores_project_shadow() {
     for folder in [&bin, &dir, &tools] {
         fs::create_dir_all(folder).unwrap();
     }
+    uat_repository(&dir);
     run(&home, &dir, &["uat", "init"], 0);
     #[cfg(windows)]
     let (name, mut launcher, system) = (
@@ -199,10 +295,17 @@ fn launcher_prefers_path_falls_back_and_ignores_project_shadow() {
         std::path::PathBuf::from("/usr/bin"),
     );
     let binary = env!("CARGO_BIN_EXE_hmh");
+    let git_name = format!("git{}", std::env::consts::EXE_SUFFIX);
+    let git_bin = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .find(|dir| dir.join(&git_name).is_file())
+        .unwrap();
     fs::write(dir.join(name), "never execute from cwd").unwrap();
     fs::copy(binary, tools.join(name)).unwrap();
     launcher
-        .env("PATH", std::env::join_paths([&tools, &system]).unwrap())
+        .env(
+            "PATH",
+            std::env::join_paths([&tools, &system, &git_bin]).unwrap(),
+        )
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .current_dir(&dir)
@@ -259,6 +362,7 @@ fn bootstrap_forwards_both_streams_and_only_contract_exit_codes() {
 #[test]
 fn diagnostic_events_never_echo_arguments_or_mix_with_receipts() {
     let home = tempfile::tempdir().unwrap();
+    uat_repository(home.path());
     let child = Command::new(env!("CARGO_BIN_EXE_hmh"))
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
@@ -404,6 +508,10 @@ fn json_project_and_uat_round_trip() {
     for cmd in ["list", "diff", "upgrade"] {
         call(&["project", cmd], 0);
     }
+    assert_eq!(
+        call(&["project", "update", "--stage", "mvp"], 0)["project"]["stage"],
+        "MVP"
+    );
     call(&["source", "remove", "local"], 3);
     call(&["uat", "init", "--journey", "check"], 0);
     call(

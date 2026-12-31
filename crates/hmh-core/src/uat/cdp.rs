@@ -72,6 +72,14 @@ pub fn validate_cdp_endpoint(raw: &str) -> Result<()> {
     cdp_url(raw).map(|_| ())
 }
 
+pub(super) fn endpoint_metadata(raw: &str) -> Result<String> {
+    Ok(cdp_url(raw)?.to_string())
+}
+
+pub(super) fn origin_error(reason: &str) -> crate::Error {
+    Code::ErrOrigin.with(json!({"reason":reason}))
+}
+
 pub(super) fn origin(s: &str) -> Result<String> {
     let u = parse(s)?;
     if !(u.scheme() == "https" || (u.scheme() == "http" && local(&u))) {
@@ -100,11 +108,16 @@ impl Drop for Packet {
 struct Connection {
     io: WebSocket<TcpStream>,
     endpoint: String,
+    input_endpoint: String,
     session: Option<String>,
     id: u64,
 }
 #[derive(Serialize, Deserialize)]
 struct Permission {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    cdp: Option<String>,
     endpoint: String,
     context: String,
     page: String,
@@ -115,6 +128,7 @@ struct Permission {
 
 impl Connection {
     fn connect(cdp: &str) -> Result<Self> {
+        let input_endpoint = endpoint_metadata(cdp)?;
         let u = cdp_url(cdp)?;
         let ws = match u.scheme() {
             "ws" => u,
@@ -164,6 +178,7 @@ impl Connection {
         Ok(Self {
             io,
             endpoint: hash(ws.as_str()),
+            input_endpoint,
             session: None,
             id: 0,
         })
@@ -220,8 +235,16 @@ impl Connection {
         }
     }
     fn page(&mut self, grant: &Permission) -> Result<String> {
-        if grant.endpoint != self.endpoint || grant.expires < chrono::Utc::now().timestamp() {
-            return Err(Code::ErrOrigin.into());
+        if grant.expires <= chrono::Utc::now().timestamp() {
+            return Err(origin_error("AUTHORIZATION_EXPIRED"));
+        }
+        if grant.endpoint != self.endpoint
+            || grant
+                .cdp
+                .as_ref()
+                .is_some_and(|endpoint| *endpoint != self.input_endpoint)
+        {
+            return Err(origin_error("CDP_MISMATCH"));
         }
         let info = self.call("Target.getTargetInfo", json!({"targetId":grant.page}))?;
         let target = &info.0["targetInfo"];
@@ -229,11 +252,11 @@ impl Connection {
             || target["type"] != "page"
             || target["targetId"] != grant.page
         {
-            return Err(Code::ErrOrigin.into());
+            return Err(origin_error("PAGE_CONTEXT_MISMATCH"));
         }
         let url = property(target, "url")?;
-        if origin(&url)? != grant.origin {
-            return Err(Code::ErrOrigin.into());
+        if origin(&url).map_err(|_| origin_error("PAGE_ORIGIN_CHANGED"))? != grant.origin {
+            return Err(origin_error("PAGE_ORIGIN_CHANGED"));
         }
         let result = self.call(
             "Target.attachToTarget",
@@ -246,10 +269,14 @@ impl Connection {
     fn isolated(&mut self, grant: &Permission, function: &str, args: Packet) -> Result<Packet> {
         let frame = self.call("Page.getFrameTree", json!({}))?;
         let main = &frame.0["frameTree"]["frame"];
-        if origin(main["url"].as_str().ok_or(Code::ErrOrigin)?)? != grant.origin
-            || grant.expires <= chrono::Utc::now().timestamp()
+        if grant.expires <= chrono::Utc::now().timestamp() {
+            return Err(origin_error("AUTHORIZATION_EXPIRED"));
+        }
+        if origin(main["url"].as_str().ok_or(Code::ErrOrigin)?)
+            .map_err(|_| origin_error("PAGE_ORIGIN_CHANGED"))?
+            != grant.origin
         {
-            return Err(Code::ErrOrigin.into());
+            return Err(origin_error("PAGE_ORIGIN_CHANGED"));
         }
         let world = self.call("Page.createIsolatedWorld", json!({"frameId":main["id"]}))?;
         let context = world.0["executionContextId"].as_i64().ok_or(Code::ErrCdp)?;
@@ -272,15 +299,28 @@ fn permission(repo: &Repo, vault: &Vault, journey: &str) -> Result<Permission> {
         }
     })?;
     let p: Permission = serde_json::from_slice(&bytes)?;
-    if p.scope != scope {
-        return Err(Code::ErrOrigin.into());
-    }
+    validate_permission(&p, &scope, chrono::Utc::now().timestamp())?;
     Ok(p)
 }
 
+fn validate_permission(p: &Permission, scope: &str, now: i64) -> Result<()> {
+    if p.scope != scope {
+        return Err(origin_error("AUTHORIZATION_SCOPE_MISMATCH"));
+    }
+    if p.expires <= now {
+        return Err(origin_error("AUTHORIZATION_EXPIRED"));
+    }
+    if p.id.is_empty() || p.cdp.is_none() {
+        return Err(
+            Code::ErrManualRequired.with(json!({"reason":"AUTHORIZATION_REAPPROVAL_REQUIRED"}))
+        );
+    }
+    Ok(())
+}
+
 fn success(pattern: &str, url: &str, approved: &str) -> Result<bool> {
-    if origin(url)? != approved {
-        return Err(Code::ErrOrigin.into());
+    if origin(url).map_err(|_| origin_error("PAGE_ORIGIN_CHANGED"))? != approved {
+        return Err(origin_error("PAGE_ORIGIN_CHANGED"));
     }
     let url = parse(url)?;
     let prefix = pattern.strip_suffix('*');
@@ -366,64 +406,107 @@ fn restore_data(mut state: Packet, grant: &Permission) -> Result<(Packet, Packet
     Ok((entries, params))
 }
 
+pub(super) fn issue(
+    repo: &Repo,
+    item: &super::Authorization,
+    start: &str,
+    commit: impl FnOnce(&mut Vault) -> Result<()>,
+) -> Result<()> {
+    let approved = origin(start)?;
+    let url = parse(start)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(Code::ErrOrigin.into());
+    }
+    let scope = repo.scope(&item.journey)?;
+    let mut conn = Connection::connect(&item.cdp)?;
+    let context = property(
+        &conn.call("Target.createBrowserContext", json!({}))?.0,
+        "browserContextId",
+    )?;
+    let result = (|| {
+        let page = property(
+            &conn
+                .call(
+                    "Target.createTarget",
+                    json!({"url":start,"browserContextId":context}),
+                )?
+                .0,
+            "targetId",
+        )?;
+        let permission = Permission {
+            id: item.id.clone(),
+            cdp: Some(item.cdp.clone()),
+            endpoint: conn.endpoint.clone(),
+            context: context.clone(),
+            page,
+            origin: approved,
+            scope: scope.clone(),
+            expires: item.expires_at.ok_or(Code::ErrConfig)?,
+        };
+        let mut vault = Vault::load(repo, true)?;
+        vault.insert(
+            &format!("@permission/{scope}"),
+            Kind::Text,
+            Some(permission.origin.clone()),
+            &Zeroizing::new(serde_json::to_vec(&permission)?),
+        )?;
+        commit(&mut vault)
+    })();
+    if result.is_err() {
+        let _ = conn.call(
+            "Target.disposeBrowserContext",
+            json!({"browserContextId":context}),
+        );
+    }
+    result
+}
+
 impl Engine {
     /// Called solely by the trusted interactive editor. Grants expire after one hour.
     pub fn uat_authorize(&self, cwd: &Path, journey: &str, cdp: &str, start: &str) -> Result<()> {
-        let approved = origin(start)?;
-        let url = parse(start)?;
-        if url.query().is_some() || url.fragment().is_some() {
-            return Err(Code::ErrOrigin.into());
-        }
-        let repo = self.uat_repo(cwd)?;
-        let scope = repo.scope(journey)?;
-        let mut conn = Connection::connect(cdp)?;
-        let context = property(
-            &conn.call("Target.createBrowserContext", json!({}))?.0,
-            "browserContextId",
-        )?;
-        let result = (|| {
-            let page = property(
-                &conn
-                    .call(
-                        "Target.createTarget",
-                        json!({"url":start,"browserContextId":context}),
-                    )?
-                    .0,
-                "targetId",
-            )?;
-            let permission = Permission {
-                endpoint: conn.endpoint.clone(),
-                context: context.clone(),
-                page,
-                origin: approved,
-                scope: scope.clone(),
-                expires: chrono::Utc::now().timestamp() + 3600,
-            };
-            let _lock = self.lock()?;
-            Vault::load(&repo, true)?.store(
-                &format!("@permission/{scope}"),
-                Kind::Text,
-                None,
-                &Zeroizing::new(serde_json::to_vec(&permission)?),
-            )
-        })();
-        if result.is_err() {
-            let _ = conn.call(
-                "Target.disposeBrowserContext",
-                json!({"browserContextId":context}),
-            );
-        }
-        result
+        let request = self.uat_authorization_request(cwd, journey, start, cdp)?;
+        self.uat_authorization_approve(cwd, &request, Some(start))?;
+        Ok(())
     }
 
     pub fn uat_inject(&self, cwd: &Path, input: Injection<'_>) -> Result<Value> {
         check_key(input.key)?;
         let repo = self.uat_repo(cwd)?;
+        let _lock = self.lock()?;
         let vault = Vault::load(&repo, false)?;
         let record = vault.record(input.key)?;
-        let grant = permission(&repo, &vault, input.journey)?;
+        let origin = record
+            .origin
+            .as_deref()
+            .ok_or_else(|| origin_error("KEY_ORIGIN_UNBOUND"))?;
+        if let Some(request) = repo.schema()?.get(input.key) {
+            if request.kind != record.kind {
+                return Err(origin_error("KEY_TYPE_MISMATCH"));
+            }
+            if request
+                .origin
+                .as_deref()
+                .is_some_and(|expected| expected != origin)
+            {
+                return Err(origin_error("KEY_REQUEST_ORIGIN_MISMATCH"));
+            }
+        }
+        let grant = permission(&repo, &vault, input.journey).map_err(|mut error| {
+            if error.code == Code::ErrManualRequired
+                || error.params["reason"] == "AUTHORIZATION_EXPIRED"
+            {
+                match super::authorization::pending_locked(&repo, input.journey, origin, input.cdp)
+                {
+                    Ok(request) => {
+                        error.params["request_id"] = json!(request.id);
+                    }
+                    Err(queue_error) => return queue_error,
+                }
+            }
+            error
+        })?;
         if record.origin.as_deref() != Some(&grant.origin) {
-            return Err(Code::ErrOrigin.into());
+            return Err(origin_error("KEY_AUTHORIZATION_ORIGIN_MISMATCH"));
         }
         let mut conn = Connection::connect(input.cdp)?;
         let url = conn.page(&grant)?;
@@ -442,7 +525,7 @@ impl Engine {
                 ("filled", css)
             }
             Destination::Cookie(name) if record.kind == Kind::Cookie => ("cookie", name),
-            Destination::LocalStorage(name) if matches!(record.kind, Kind::Token | Kind::Text) => {
+            Destination::LocalStorage(name) if record.kind == Kind::Token => {
                 ("local-storage", name)
             }
             Destination::Header(name)
@@ -450,7 +533,7 @@ impl Engine {
             {
                 ("header", name)
             }
-            _ => return Err(Code::ErrOrigin.into()),
+            _ => return Err(origin_error("KEY_DESTINATION_MISMATCH")),
         };
         if action != "filled" {
             check_key(name)?;
@@ -476,6 +559,7 @@ impl Engine {
 
     pub fn uat_restore_storage(&self, cwd: &Path, journey: &str, cdp: &str) -> Result<Value> {
         let repo = self.uat_repo(cwd)?;
+        let _lock = self.lock()?;
         let vault = Vault::load(&repo, false)?;
         let grant = permission(&repo, &vault, journey)?;
         let key = format!("@storage/{}", grant.scope);
@@ -530,8 +614,8 @@ impl Engine {
                 _ => continue,
             }
         }
-        if grant.expires < chrono::Utc::now().timestamp() {
-            return Err(Code::ErrOrigin.into());
+        if grant.expires <= chrono::Utc::now().timestamp() {
+            return Err(origin_error("AUTHORIZATION_EXPIRED"));
         }
         let app = conn.isolated(&grant, SAVE, Packet(Value::Null))?;
         let storage = app.0["result"]["value"].as_array().ok_or(Code::ErrOrigin)?;
@@ -627,6 +711,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expiry_scope_and_legacy_grants_have_distinct_safe_diagnostics() {
+        let mut grant = Permission {
+            id: "fixture".into(),
+            cdp: Some("http://127.0.0.1:9222/".into()),
+            endpoint: "fixture".into(),
+            context: "isolated".into(),
+            page: "page".into(),
+            origin: "https://uat.example.invalid".into(),
+            scope: "scope".into(),
+            expires: 100,
+        };
+        assert_eq!(
+            validate_permission(&grant, "scope", 100)
+                .unwrap_err()
+                .params["reason"],
+            "AUTHORIZATION_EXPIRED"
+        );
+        assert_eq!(
+            validate_permission(&grant, "other", 1).unwrap_err().params["reason"],
+            "AUTHORIZATION_SCOPE_MISMATCH"
+        );
+        validate_permission(&grant, "scope", 1).unwrap();
+        grant.id.clear();
+        assert_eq!(
+            validate_permission(&grant, "scope", 1).unwrap_err().code,
+            Code::ErrManualRequired
+        );
+    }
+
+    #[test]
     fn cdp_hosts_are_limited_to_loopback() {
         for host in ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"] {
             validate_cdp_endpoint(&format!("http://{host}:9222")).unwrap();
@@ -689,6 +803,8 @@ mod tests {
     #[test]
     fn storage_is_bound_to_the_current_grant_and_host_only() {
         let mut grant = Permission {
+            id: "fixture".into(),
+            cdp: None,
             endpoint: "fixture".into(),
             context: "ctx".into(),
             page: "page".into(),

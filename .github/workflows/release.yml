@@ -38,6 +38,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       SUFFIX: ${{ matrix.suffix }}
+      HMH_RELEASE_PUBLIC_KEY: 'RWRiGrWTD8Rn2yeG65vktEwZKCKdjzcM1rzrmsJlWd9e/D1kIoVHW2JX'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +60,9 @@ jobs:
       - name: Build and verify single binary
         run: |
           bash scripts/check-release-version.sh
+          if [[ -z "$HMH_RELEASE_PUBLIC_KEY" ]]; then
+            echo '::warning::HMH_RELEASE_PUBLIC_KEY is unset; ordinary builds remain available, but these binaries refuse self-update.'
+          fi
           cargo +stable build --release --locked -p hmh-cli --target "$TARGET"
           mkdir -p dist
           asset="hmh-$TARGET$SUFFIX"
@@ -110,6 +114,30 @@ jobs:
           "$asset" --version | cmp - "$asset.version"
           sha256sum "${assets[@]}" > SHA256SUMS
           sha256sum --check SHA256SUMS
+      - name: Sign release manifest when the CI signing key is configured
+        shell: bash
+        env:
+          HMH_RELEASE_SECRET_KEY: ${{ secrets.HMH_RELEASE_SECRET_KEY }}
+          HMH_RELEASE_PUBLIC_KEY: 'RWRiGrWTD8Rn2yeG65vktEwZKCKdjzcM1rzrmsJlWd9e/D1kIoVHW2JX'
+        run: |
+          if [[ -z "$HMH_RELEASE_SECRET_KEY" ]]; then
+            echo '::warning::HMH_RELEASE_SECRET_KEY is unset; publishing unsigned artifacts for manual verification only. Signed self-update will refuse this release.'
+            echo 'Unsigned release: configure the Ed25519 Minisign secret and public key to enable self-update.' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ -z "$HMH_RELEASE_PUBLIC_KEY" ]]; then
+            echo '::error::Signing requires HMH_RELEASE_PUBLIC_KEY so the key pair can be checked.'
+            exit 1
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends minisign
+          keyfile=$(mktemp)
+          chmod 600 "$keyfile"
+          trap 'rm -f -- "$keyfile"' EXIT
+          printf '%s\n' "$HMH_RELEASE_SECRET_KEY" > "$keyfile"
+          unset HMH_RELEASE_SECRET_KEY
+          minisign -S -W -s "$keyfile" -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig -t "hmh-release:$GITHUB_REF_NAME"
+          minisign -V -P "$HMH_RELEASE_PUBLIC_KEY" -m dist/SHA256SUMS -x dist/SHA256SUMS.minisig
       - name: Publish for the existing tag
         working-directory: dist
         shell: bash
@@ -117,5 +145,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(hmh-x86_64-pc-windows-msvc.exe hmh-aarch64-apple-darwin hmh-x86_64-unknown-linux-gnu)
+          if [[ -f SHA256SUMS.minisig ]]; then assets+=(SHA256SUMS.minisig); fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --generate-notes "${assets[@]}" SHA256SUMS

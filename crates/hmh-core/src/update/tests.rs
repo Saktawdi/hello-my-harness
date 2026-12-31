@@ -1,6 +1,135 @@
 use super::*;
 
 #[test]
+fn embedded_key_configuration_fails_closed() {
+    for key in [None, Some(""), Some("not-a-key")] {
+        assert_eq!(public_key(key).err().unwrap().code, Code::ErrSignature);
+    }
+}
+
+#[test]
+fn signed_installation_binds_the_manifest_key_release_and_binary() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+    let pair = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let wrong = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
+    let key = public_key(Some(&pair.pk.to_base64())).unwrap();
+    let wrong_key = public_key(Some(&wrong.pk.to_base64())).unwrap();
+    let asset = "hmh-x86_64-pc-windows-msvc.exe";
+    let sums = format!("{:x}  {asset}\n", Sha256::digest(b"verified"));
+    let signature = minisign::sign(
+        Some(&pair.pk),
+        &pair.sk,
+        sums.as_bytes(),
+        Some("hmh-release:v0.1.4"),
+        None,
+    )
+    .unwrap()
+    .to_string();
+    for (manifest, release, trust, body, error, requests) in [
+        (sums.clone(), "v0.1.4", &key, "verified", None, 3),
+        (
+            sums.replace('a', "b"),
+            "v0.1.4",
+            &key,
+            "verified",
+            Some(Code::ErrSignature),
+            2,
+        ),
+        (
+            sums.clone(),
+            "v0.1.5",
+            &key,
+            "verified",
+            Some(Code::ErrSignature),
+            2,
+        ),
+        (
+            sums.clone(),
+            "v0.1.4",
+            &wrong_key,
+            "verified",
+            Some(Code::ErrSignature),
+            2,
+        ),
+        (
+            sums.clone(),
+            "v0.1.4",
+            &key,
+            "tampered",
+            Some(Code::ErrChecksum),
+            3,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = registry::canonical(dir.path()).unwrap();
+        let exe = root.join("hmh");
+        fs::write(&exe, "original").unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let signature = signature.clone();
+        let worker = thread::spawn(move || {
+            let routes = [
+                ("/sums", manifest),
+                ("/signature", signature),
+                ("/binary", body.into()),
+            ];
+            let mut count = 0;
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let Some(line) = lines.next() else {
+                    break;
+                };
+                let (route, body) = &routes[count];
+                assert_eq!(line.unwrap(), format!("GET {route} HTTP/1.1"));
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+                count += 1;
+            }
+            count
+        });
+        let check = UpdateCheck {
+            current: "v0.1.3".into(),
+            latest: release.into(),
+            update_available: true,
+            asset,
+            download_url: format!("http://{addr}/binary"),
+            checksum_url: format!("http://{addr}/sums"),
+            signature_url: Some(format!("http://{addr}/signature")),
+            trusted_key_configured: true,
+            local: true,
+        };
+        let result = apply_with_key(&check, &exe, trust);
+        drop(TcpStream::connect(addr).unwrap());
+        assert_eq!(worker.join().unwrap(), requests);
+        assert_eq!(result.err().map(|e| e.code), error);
+        assert_eq!(
+            fs::read(&exe).unwrap(),
+            if error.is_some() {
+                b"original".as_slice()
+            } else {
+                b"verified".as_slice()
+            }
+        );
+        cleanup_old_binary(&exe);
+        assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn assets_match_the_release_matrix() {
     for (os, arch, asset) in [
         ("windows", "x86_64", "hmh-x86_64-pc-windows-msvc.exe"),

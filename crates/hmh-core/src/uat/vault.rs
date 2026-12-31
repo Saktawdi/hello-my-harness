@@ -1,16 +1,18 @@
 use super::{Kind, Repo};
 use crate::{
     Code, Result,
-    registry::{Change, guard, present, save},
+    registry::{Change, guard, present, transaction},
 };
 use aes_gcm::{
     AeadInPlace, Aes256Gcm, KeyInit, Nonce,
     aead::{OsRng, rand_core::RngCore},
 };
 use data_encoding::{BASE32_NOPAD, BASE64};
+use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+use sha2::Sha256;
 use std::{
     collections::BTreeMap,
     fs,
@@ -18,20 +20,51 @@ use std::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-fn random_error(_: aes_gcm::aead::rand_core::Error) -> crate::Error {
+pub(super) fn random_error(_: aes_gcm::aead::rand_core::Error) -> crate::Error {
     Code::ErrKeyring.with(serde_json::json!({"reason":"RANDOM_UNAVAILABLE"}))
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Sealed {
+    #[serde(default = "legacy_version")]
+    version: u8,
     nonce: String,
     ciphertext: String,
     pub kind: Kind,
     pub origin: Option<String>,
 }
 
-fn aad(repo: &str, key: &str, kind: Kind, origin: Option<&str>) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&(1, repo, key, kind, origin))?)
+fn legacy_version() -> u8 {
+    1
+}
+
+fn aad(version: u8, repo: &str, key: &str, kind: Kind, origin: Option<&str>) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(version, repo, key, kind, origin))?)
+}
+
+fn encryption_key(master: &[u8], repo: &str, key: &str, version: u8) -> Result<Zeroizing<Vec<u8>>> {
+    if master.len() != 32 {
+        return Err(Code::ErrVaultIntegrity.into());
+    }
+    if version == 1 {
+        return Ok(Zeroizing::new(master.to_vec()));
+    }
+    if version != 2 {
+        return Err(Code::ErrVaultIntegrity.into());
+    }
+    let purpose = if key.starts_with("@permission/") {
+        "authorization"
+    } else if key.starts_with("@storage/") {
+        "browser-storage"
+    } else {
+        "credential"
+    };
+    let info = serde_json::to_vec(&("hello-my-harness.uat", version, purpose, key))?;
+    let mut derived = Zeroizing::new(vec![0; 32]);
+    Hkdf::<Sha256>::new(Some(repo.as_bytes()), master)
+        .expand(&info, &mut derived)
+        .map_err(|_| Code::ErrVaultIntegrity)?;
+    Ok(derived)
 }
 
 impl Sealed {
@@ -43,7 +76,9 @@ impl Sealed {
         origin: Option<String>,
         bytes: &[u8],
     ) -> Result<Self> {
-        let cipher = Aes256Gcm::new_from_slice(master).map_err(|_| Code::ErrVaultIntegrity)?;
+        let version = 2;
+        let derived = encryption_key(master, repo, key, version)?;
+        let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|_| Code::ErrVaultIntegrity)?;
         let mut nonce = [0; 12];
         OsRng.try_fill_bytes(&mut nonce).map_err(random_error)?;
         let mut buf = Zeroizing::new(Vec::with_capacity(bytes.len() + 16));
@@ -51,11 +86,12 @@ impl Sealed {
         cipher
             .encrypt_in_place(
                 Nonce::from_slice(&nonce),
-                &aad(repo, key, kind, origin.as_deref())?,
+                &aad(version, repo, key, kind, origin.as_deref())?,
                 &mut *buf,
             )
             .map_err(|_| Code::ErrVaultIntegrity)?;
         Ok(Self {
+            version,
             nonce: BASE64.encode(&nonce),
             ciphertext: BASE64.encode(&buf),
             kind,
@@ -64,7 +100,8 @@ impl Sealed {
     }
 
     fn open(&self, master: &[u8], repo: &str, key: &str) -> Result<Zeroizing<Vec<u8>>> {
-        let cipher = Aes256Gcm::new_from_slice(master).map_err(|_| Code::ErrVaultIntegrity)?;
+        let derived = encryption_key(master, repo, key, self.version)?;
+        let cipher = Aes256Gcm::new_from_slice(&derived).map_err(|_| Code::ErrVaultIntegrity)?;
         let nonce = BASE64
             .decode(self.nonce.as_bytes())
             .map_err(|_| Code::ErrVaultIntegrity)?;
@@ -79,7 +116,7 @@ impl Sealed {
         cipher
             .decrypt_in_place(
                 Nonce::from_slice(&nonce),
-                &aad(repo, key, self.kind, self.origin.as_deref())?,
+                &aad(self.version, repo, key, self.kind, self.origin.as_deref())?,
                 &mut *buf,
             )
             .map_err(|_| Code::ErrVaultIntegrity)?;
@@ -96,7 +133,7 @@ struct Envelope {
 impl Default for Envelope {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             records: BTreeMap::new(),
         }
     }
@@ -108,6 +145,7 @@ pub(super) struct Vault {
     path: PathBuf,
     master: Zeroizing<Vec<u8>>,
     data: Envelope,
+    before: Option<Vec<u8>>,
 }
 
 impl Vault {
@@ -118,7 +156,9 @@ impl Vault {
         }
         let bytes = fs::read(path)?;
         let data: Envelope = serde_json::from_slice(&bytes).map_err(|_| Code::ErrVaultIntegrity)?;
-        if data.version != 1 {
+        if !matches!(data.version, 1 | 2)
+            || data.records.values().any(|r| r.version != data.version)
+        {
             return Err(Code::ErrVaultIntegrity.into());
         }
         Ok((data, Some(bytes)))
@@ -127,9 +167,17 @@ impl Vault {
     // Deleting a single opaque record never needs to expose plaintext, rotate
     // the master key, or touch a different worktree's grants.
     pub fn removal(repo: &Repo, key: &str) -> Result<Option<Change>> {
+        Self::removals(repo, [key.to_owned()])
+    }
+
+    pub fn removals(repo: &Repo, keys: impl IntoIterator<Item = String>) -> Result<Option<Change>> {
         let path = repo.vault.join("secrets.enc.json");
         let (mut data, before) = Self::read(&path)?;
-        if data.records.remove(key).is_none() {
+        let mut removed = false;
+        for key in keys {
+            removed |= data.records.remove(&key).is_some();
+        }
+        if !removed {
             return Ok(None);
         }
         let after = if data.records.is_empty() {
@@ -148,7 +196,6 @@ impl Vault {
         let path = repo.vault.join("secrets.enc.json");
         let (data, bytes) = Self::read(&path)?;
         let exists = bytes.is_some();
-        drop(bytes);
         let mut master = Zeroizing::new(Vec::new());
         if create || exists {
             let entry = keyring::Entry::new("hello-my-harness.uat", &repo.id)
@@ -177,6 +224,7 @@ impl Vault {
             path,
             master,
             data,
+            before: bytes,
         })
     }
     pub fn store(
@@ -186,9 +234,80 @@ impl Vault {
         origin: Option<String>,
         value: &[u8],
     ) -> Result<()> {
+        self.insert(key, kind, origin, value)?;
+        self.persist()
+    }
+
+    pub fn insert(
+        &mut self,
+        key: &str,
+        kind: Kind,
+        origin: Option<String>,
+        value: &[u8],
+    ) -> Result<()> {
+        if self.data.version == 1 {
+            let mut upgraded = BTreeMap::new();
+            for (name, record) in &self.data.records {
+                let bytes = record.open(&self.master, &self.id, name)?;
+                upgraded.insert(
+                    name.clone(),
+                    Sealed::seal(
+                        &self.master,
+                        &self.id,
+                        name,
+                        record.kind,
+                        record.origin.clone(),
+                        &bytes,
+                    )?,
+                );
+            }
+            self.data = Envelope {
+                version: 2,
+                records: upgraded,
+            };
+        }
         let record = Sealed::seal(&self.master, &self.id, key, kind, origin, value)?;
         self.data.records.insert(key.into(), record);
-        save(&self.path, &self.data)
+        Ok(())
+    }
+
+    pub fn change(&self) -> Result<Change> {
+        Ok(Change {
+            path: self.path.clone(),
+            before: self.before.clone(),
+            after: Some(serde_json::to_vec_pretty(&self.data)?),
+        })
+    }
+
+    pub fn persist(&mut self) -> Result<()> {
+        let change = self.change()?;
+        transaction(std::slice::from_ref(&change), || Ok(()))?;
+        self.before = change.after;
+        Ok(())
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.data.records.keys().map(String::as_str)
+    }
+
+    pub fn import_target(repo: &Repo, master: Zeroizing<Vec<u8>>, reset: bool) -> Result<Self> {
+        let path = repo.vault.join("secrets.enc.json");
+        let (data, before) = Self::read(&path)?;
+        Ok(Self {
+            id: repo.id.clone(),
+            path,
+            master,
+            data: if reset { Envelope::default() } else { data },
+            before,
+        })
+    }
+
+    pub fn stored_keys(repo: &Repo) -> Result<Vec<String>> {
+        Ok(Self::read(&repo.vault.join("secrets.enc.json"))?
+            .0
+            .records
+            .into_keys()
+            .collect())
     }
     pub fn record(&self, key: &str) -> Result<&Sealed> {
         self.data.records.get(key).ok_or(Code::SecretMissing.into())
@@ -261,6 +380,95 @@ mod tests {
             path: dir.join("secrets.enc.json"),
             master: Zeroizing::new(vec![7; 32]),
             data: Envelope::default(),
+            before: None,
+        }
+    }
+
+    #[test]
+    fn legacy_ciphertext_migrates_on_a_successful_write_and_retains_all_bindings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault = test_vault(&crate::registry::canonical(tmp.path()).unwrap());
+        let nonce = [3; 12];
+        let origin = Some("https://uat.example.invalid".to_owned());
+        let mut bytes = b"synthetic-legacy".to_vec();
+        Aes256Gcm::new_from_slice(&vault.master)
+            .unwrap()
+            .encrypt_in_place(
+                Nonce::from_slice(&nonce),
+                &aad(1, &vault.id, "OLD", Kind::Text, origin.as_deref()).unwrap(),
+                &mut bytes,
+            )
+            .unwrap();
+        vault.data.version = 1;
+        vault.data.records.insert(
+            "OLD".into(),
+            Sealed {
+                version: 1,
+                nonce: BASE64.encode(&nonce),
+                ciphertext: BASE64.encode(&bytes),
+                kind: Kind::Text,
+                origin,
+            },
+        );
+        vault.persist().unwrap();
+        let before = fs::read(&vault.path).unwrap();
+        assert_eq!(&**vault.open("OLD").unwrap(), b"synthetic-legacy");
+        assert_eq!(fs::read(&vault.path).unwrap(), before);
+        vault
+            .store("NEW", Kind::Password, None, b"synthetic-new")
+            .unwrap();
+        assert_eq!(vault.data.version, 2);
+        assert!(
+            vault
+                .data
+                .records
+                .values()
+                .all(|record| record.version == 2)
+        );
+        assert_eq!(&**vault.open("OLD").unwrap(), b"synthetic-legacy");
+        assert_ne!(
+            encryption_key(&vault.master, &vault.id, "OLD", 2).unwrap(),
+            encryption_key(&vault.master, &vault.id, "@storage/OLD", 2).unwrap()
+        );
+        let record = vault.data.records.get_mut("OLD").unwrap();
+        record.version = 1;
+        assert!(vault.open("OLD").is_err());
+    }
+
+    #[test]
+    fn failed_migration_preserves_the_original_and_random_nonces_do_not_repeat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut vault = test_vault(&crate::registry::canonical(tmp.path()).unwrap());
+        vault.data.version = 1;
+        vault.data.records.insert(
+            "OLD".into(),
+            Sealed {
+                version: 1,
+                nonce: BASE64.encode(&[0; 12]),
+                ciphertext: String::new(),
+                kind: Kind::Text,
+                origin: None,
+            },
+        );
+        vault.persist().unwrap();
+        let before = fs::read(&vault.path).unwrap();
+        assert_eq!(
+            vault
+                .store("NEW", Kind::Text, None, b"synthetic")
+                .unwrap_err()
+                .code,
+            Code::ErrVaultIntegrity
+        );
+        assert_eq!(fs::read(&vault.path).unwrap(), before);
+        let mut nonces = std::collections::BTreeSet::new();
+        for _ in 0..128 {
+            assert!(
+                nonces.insert(
+                    Sealed::seal(&[7; 32], "repo", "key", Kind::Text, None, b"synthetic")
+                        .unwrap()
+                        .nonce
+                )
+            );
         }
     }
 
@@ -283,6 +491,7 @@ mod tests {
                     Request {
                         kind: Kind::Text,
                         desc: "fixture".to_owned(),
+                        origin: None,
                     },
                 )
             })

@@ -76,14 +76,31 @@ mod tests {
         let new = sibling(&exe, ".new");
         fs::write(&exe, "original").unwrap();
         fs::write(&new, "verified").unwrap();
-        let _lock = fs::File::options()
+        let lock = fs::File::options()
             .read(true)
             .share_mode(1)
             .open(&new)
             .unwrap();
         assert_eq!(swap(&exe, &old, &new).unwrap_err().code, Code::ErrIo);
-        assert_eq!(fs::read(exe).unwrap(), b"original");
+        assert_eq!(fs::read(&exe).unwrap(), b"original");
         assert!(!old.exists());
+        // A failed swap restores a usable original and permits a clean retry.
+        drop(lock);
+        swap(&exe, &old, &new).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"verified");
+        assert_eq!(fs::read(&old).unwrap(), b"original");
+        cleanup_old_binary(&exe);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn recovery_copy_is_never_cleaned_up_without_a_live_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hmh.exe");
+        let old = sibling(&exe, ".old");
+        fs::write(&old, b"original").unwrap();
+        cleanup_old_binary(&exe);
+        assert_eq!(fs::read(old).unwrap(), b"original");
     }
 
     #[test]

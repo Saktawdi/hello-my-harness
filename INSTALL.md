@@ -89,6 +89,8 @@ hmh --version
 
 安装前核对 `current -> latest` 与程序路径，输入 `y` 或 `yes` 确认，大小写均可。非交互终端需要更新时，缺少 `--yes` 会返回 `ERR_TTY_REQUIRED`（退出 `2`）。`--yes` 只跳过确认，仍强制按原始文件名匹配同版 `SHA256SUMS` 中唯一一行并校验 SHA-256。缺行、重复、格式错误或散列不符时退出 `4`，保留原程序。
 
+`v0.1.4` 起，在摘要匹配前先用构建时内嵌的 Ed25519 公钥验证 `SHA256SUMS.minisig` 与可信注释中的发行版本。未配置公钥、缺签名或验签失败返回 `ERR_SIGNATURE`（4），原程序保持可用。v0.1.3 的旧更新器没有独立验签，请先人工安装受信的 v0.1.4。公钥注入、CI 私钥及无签名构建行为见[发布说明](docs/release.md)。
+
 文件在程序同目录下载并校验。macOS 和 Linux 将新文件权限设为 `0755` 后原子替换。Windows 先暂存 `hmh.exe.new`，将原程序改名为 `hmh.exe.old`，再把新程序改回 `hmh.exe`。最后一步失败会尝试恢复原名。下次启动会自动尝试清理 `.old`，`--check` 除外。遇到冲突或恢复失败时先核对路径和残留文件，勿直接覆盖。
 
 ## 可选宿主同步
@@ -251,7 +253,7 @@ bash scripts/bootstrap.sh --target "../legacy" --stage production --local-only
 
 先查 `PATH` 中的 `hmh`，再查[受信安装路径](#获取-cli)。始终核对实际位置，禁止使用项目内的同名程序。无 CLI 时免登录页面可按 [browser-uat](skills/browser-uat/SKILL.md) 做无凭据验收。依赖登录时先安装，无法隔离时标 `BLOCKED`。
 
-在 Git 项目根确认 `git ls-files -- uat-report` 无输出，`git -c core.excludesFile= check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 worktree 对应 `.git/info/exclude` 的整目录规则。空配置值跨平台禁用用户级排除文件，避免误把个人规则当成项目保护。缺失时在自有仓经授权加入 `/uat-report/` 再检查。用户级忽略和只匹配子项的 `uat-report/*` 都不够。非 Git 目录以 `--cwd` 的规范路径为根并派生独立标识，移动后标识会变化。Git 元数据损坏时停止。日后纳入版本管理前先忽略整个报告目录。
+在 Git 项目根确认 `git ls-files -- uat-report` 无输出，`git -c core.excludesFile= check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 worktree 对应 `.git/info/exclude` 的整目录规则。空配置值跨平台禁用用户级排除文件，避免误把个人规则当成项目保护。缺失时在自有仓经授权加入 `/uat-report/` 再检查。用户级忽略和只匹配子项的 `uat-report/*` 都不够。UAT 仅接受 Git 工作树，非 Git 目录、裸仓或损坏元数据返回 `ERR_NOT_REPOSITORY`。核心会将子目录解析到工作树根；Agent 仍须始终显式传根目录 `--cwd`。
 
 ```bash
 # 在母库根执行，目标路径可以有空格
@@ -265,9 +267,12 @@ bash scripts/bootstrap.sh --target "../demo" --init-uat shop-checkout
 | 命令 | 成功回执中的字段与约束 |
 | --- | --- |
 | `hmh uat init [--journey <JOURNEY>]` | `initialized` 和 `journey`。指定旅程才创建 `uat-report/active/<JOURNEY>/`。同名可续跑，另开前须归档 |
-| `hmh uat request --key <KEY> --desc <DESC> [--type <KIND>]` | `key`。只把声明写入 `uat-report/uat-secrets.schema.json`，不接收字段值 |
-| `hmh uat status` | `keys` 数组，每项仅 `key`、`desc`、`status`（`ready`、`missing`、`corrupt`）。错误回执同时保留 `params.keys`。损坏报 `ERR_VAULT_INTEGRITY`（4），缺项报 `SECRET_MISSING`（2）。若 `params.reason` 是 `KEYRING_MISSING`，先恢复原密钥环条目，不重建密钥 |
-| `hmh uat edit [--key <KEY> [--desc <DESC>] [--type <KIND>]] [--origin <ORIGIN> [--cdp <CDP>]] [--journey <JOURNEY>]` | `status=ready`。用户在 TTY 隐藏输入，省略键时补缺并重录损坏项。浏览器授权同时指定来源、端点和已初始化的旅程。已有值用 `--key` 重新绑定 |
+| `hmh uat request --key <KEY> --desc <DESC> [--type <KIND>] [--origin <ORIGIN>]` | `key`。只把声明写入 `uat-report/uat-secrets.schema.json`，不接收字段值 |
+| `hmh uat key-update --key <KEY> [--type <KIND>] [--origin <ORIGIN> \| --clear-origin]` | 用户在 TTY 确认后于核心内重加密，不显示或重新录入值 |
+| `hmh uat export <FILE>` / `hmh uat import <FILE> [--replace]` | TTY 隐藏输入口令；导出始终加密，导入默认整批拒绝冲突，显式替换仍须确认 |
+| `hmh uat authorization request/list/approve/revoke` | 提案、待审批/生效/历史列表、人工审批及按 ID / 旅程吊销；参数见 [API 说明](docs/uat-api.md) |
+| `hmh uat status` | `keys` 数组，每项仅 `key`、`desc`、`status`（`ready`、`missing`、`corrupt`、`type_mismatch`、`origin_mismatch`）。错误回执同时保留 `params.keys`。损坏报 `ERR_VAULT_INTEGRITY`（4），缺项或元数据不匹配报 `SECRET_MISSING`（2）。若 `params.reason` 是 `KEYRING_MISSING`，先恢复原密钥环条目或用户的加密备份，不通过重录强行重建 |
+| `hmh uat edit [--key <KEY> [--desc <DESC>] [--type <KIND>]] [--origin <ORIGIN> [--cdp <CDP>]] [--journey <JOURNEY>]` | `status=ready`。用户在 TTY 隐藏输入，省略键时补缺并重录损坏项。浏览器授权同时指定来源、端点和已初始化的旅程。已有值用 `key-update` 确认后重加密，免重输明文 |
 | `hmh uat inject --cdp <CDP> --key <KEY> [--journey <JOURNEY>] --selector <SELECTOR>` | `key`、`action`。目标四选一，`--selector <SELECTOR>` 支持输入框、`textarea` 和 `contenteditable`，可加 `--submit`、`--mask-after`。也可将选择器选项替换为 `--cookie <COOKIE>`、`--local-storage <LOCAL_STORAGE>`、`--header <HEADER>` 之一 |
 | `hmh uat inject --cdp <CDP> --restore-storage [--journey <JOURNEY>]` | `action=restored`。只在原授权有效期内向同一隔离页面恢复 `wait-login` 加密保存的同源 LocalStorage 和符合条件的本站 Cookie。不可与键或其他目标合用，重新授权后须重新登录 |
 | `hmh uat wait-login --cdp <CDP> --success-url <SUCCESS_URL> [--journey <JOURNEY>] [--timeout <TIMEOUT>]` | `status=ready`。需要 TTY，用户接管登录。允许尾部 `*`，默认等待 120 秒，上限 900 秒 |
@@ -277,6 +282,8 @@ bash scripts/bootstrap.sh --target "../demo" --init-uat shop-checkout
 `edit`、`inject`、`wait-login` 的默认旅程为 `default`。Git 工作树按规范化的 `git rev-parse --git-common-dir` 派生 `repo_id`，同仓库的工作树共享用户目录下的加密库，独立克隆分开。报告、授权和会话按工作树与旅程隔离。密文、密钥、程序本体与登录态不得进入报告目录。
 
 `--header` 仅接受绑定来源的 `token` 类型和 `Authorization` 或 `X-*` 头名。完整头值由用户在 `edit` 中录入，只向授权页当前路径发一次同源 GET，不带查询串，不跟随重定向。凭据禁止经对话、参数、环境变量、剪贴板、文件或日志传递。授权前至登录结束全程停采，恢复前丢弃登录期缓冲。证据须先在受信端脱敏，`zeroize` / `redact` 只是降低泄露窗口的纵深防御，不能替代隔离、停采和落盘前过滤。完整流程见 [$browser-uat](skills/browser-uat/SKILL.md)。
+
+表单 selector 只用 `password` / `text` / `totp`，Header 和 LocalStorage 只用 `token`，Cookie 只用 `cookie`。类型或来源改变须重发提案，再由用户确认 `key-update`。缺授权注入自动加入待审批队列；一小时内在原旅程、来源、端点与隔离页范围可重复注入。加密恢复、旧密文迁移与脱敏诊断见 [UAT 与项目 API](docs/uat-api.md)。
 
 ### 退出码
 
