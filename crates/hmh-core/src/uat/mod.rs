@@ -7,7 +7,7 @@ use crate::{
     },
     source::git,
 };
-pub use cdp::{Destination, Injection};
+pub use cdp::{Destination, Injection, validate_cdp_endpoint};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -275,6 +275,11 @@ pub(super) fn redact_text(
 }
 
 fn redact_file(path: &Path, secrets: &[(String, Zeroizing<Vec<u8>>)]) -> Result<Value> {
+    // Recheck after loading the vault, just before reading the report.
+    guard(path)?;
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(Code::ErrUnsafePath.into());
+    }
     let raw = Zeroizing::new(fs::read(path)?);
     let text = std::str::from_utf8(&raw).map_err(|_| Code::ErrRedaction)?;
     let clean = redact_text(text, secrets)?;
@@ -327,9 +332,7 @@ impl Engine {
             if git::tracked(&root, "uat-report")? {
                 return Err(Code::ErrUatTracked.into());
             }
-            if !git::ignored(&root, "uat-report/")? {
-                return Err(Code::ErrUatNotGitignored.into());
-            }
+            git::require_report_ignored(&root)?;
         }
         let report = under(&root, "uat-report")?;
         for dir in ["active", "archive"] {
@@ -488,7 +491,9 @@ impl Engine {
         let _lock = self.lock()?;
         let path = canonical(cwd)?.join(file);
         guard(&path)?;
-        if !path.starts_with(repo.report.join("active")) || !path.is_file() {
+        if !path.starts_with(repo.report.join("active"))
+            || !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
             return Err(Code::ErrUnsafePath.into());
         }
         let secrets = Vault::load(&repo, false)?.secrets()?;
@@ -532,5 +537,26 @@ impl Engine {
         }
         fs::rename(src, dest)?;
         Ok(json!({"archive":format!("uat-report/{relative}")}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redaction_replaces_the_directory_entry_without_truncating_the_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = canonical(tmp.path()).unwrap();
+        let file = dir.join("report.md");
+        let original = dir.join("other.md");
+        fs::write(&file, "fixture-value").unwrap();
+        fs::hard_link(&file, &original).unwrap();
+        let values = [("ACCOUNT".into(), Zeroizing::new(b"fixture-value".to_vec()))];
+        assert_eq!(redact_file(&file, &values).unwrap()["redacted"], true);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "[REDACTED:ACCOUNT]");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "fixture-value");
+        assert_eq!(redact_file(&file, &values).unwrap()["redacted"], false);
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
     }
 }

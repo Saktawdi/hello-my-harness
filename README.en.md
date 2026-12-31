@@ -28,6 +28,27 @@ Switch assistants without maintaining three copies of your rules. Keep review, a
 
 Download the platform binary and the matching `SHA256SUMS` file from the [latest release](https://github.com/Saktawdi/hello-my-harness/releases/latest). Use the [checksum and installation commands](./INSTALL.en.md#get-the-cli) before renaming the file. Installing the CLI leaves host rules and skills untouched. You can use browser UAT without syncing a host.
 
+For a first install, copy the block for your platform below. It uses HTTPS, downloads the original asset and `SHA256SUMS` from the same `v0.1.3` release, requires exactly one matching checksum entry, and writes only to the trusted directory. It stops when the destination already exists or is a link.
+
+```bash
+set -euo pipefail
+version=v0.1.3; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
+case "$(uname -s)-$(uname -m)" in Linux-x86_64) asset=hmh-x86_64-unknown-linux-gnu; hash_cmd=sha256sum;; Darwin-arm64) asset=hmh-aarch64-apple-darwin; hash_cmd=shasum;; *) echo 'unsupported platform' >&2; exit 1;; esac
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/$asset" -o "$tmp/$asset"
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
+expected=$(awk -v f="$asset" '$2==f && NF==2 {print $1}' "$tmp/SHA256SUMS"); test "$(printf '%s\n' "$expected" | wc -l)" -eq 1
+if [ "$hash_cmd" = sha256sum ]; then actual=$(sha256sum "$tmp/$asset" | awk '{print $1}'); else actual=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}'); fi; test "${actual,,}" = "${expected,,}"
+bin="$HOME/.hello-my-harness/bin"; mkdir -p "$bin"; test ! -e "$bin/hmh" && test ! -L "$bin/hmh"; install -m 0755 "$tmp/$asset" "$bin/hmh"; "$bin/hmh" --version
+```
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$version = 'v0.1.3'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("hmh-" + [guid]::NewGuid()); New-Item -ItemType Directory -Path $tmp | Out-Null
+try { Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset); Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS'); $rows = @(Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { if ($_ -match '^(?<hash>[0-9a-fA-F]{64})[ \t]+[* ]?(?<name>[^ \t]+)\s*$' -and $Matches.name -ceq $asset) { $Matches.hash } }); if ($rows.Count -ne 1 -or ((Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash -ine $rows[0])) { throw 'SHA-256 mismatch' }; $bin = Join-Path $HOME '.hello-my-harness\bin'; New-Item -ItemType Directory -Path $bin -Force | Out-Null; $dest = Join-Path $bin 'hmh.exe'; if ($null -ne (Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue)) { throw "destination exists: $dest" }; Copy-Item -LiteralPath (Join-Path $tmp $asset) -Destination $dest; & $dest --version } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
 | Platform | Release asset | Suggested install path |
 | --- | --- | --- |
 | Windows x86_64 | `hmh-x86_64-pc-windows-msvc.exe` | `%USERPROFILE%\.hello-my-harness\bin\hmh.exe` |
@@ -52,6 +73,17 @@ For Bash or zsh, run the following line. Open a new terminal and check the resol
 rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line='export PATH="$HOME/.hello-my-harness/bin:$PATH"'; grep -qxF "$line" "$rc" 2>/dev/null || printf '\n%s\n' "$line" >> "$rc"
 ```
 
+### Update an installed CLI
+
+Starting with `v0.1.3`, `hmh` checks for CLI updates only when you run `hmh self-update`. For earlier versions, [upgrade manually](./INSTALL.en.md#get-the-cli) once.
+
+| CLI quick reference | Action |
+| --- | --- |
+| `hmh self-update --check` | Compare versions without writing to disk. Add `--json` for a single-line receipt. |
+| `hmh self-update [--yes]` | Review the versions and executable path before updating. Non-interactive installs require `--yes`. |
+
+Both forms accept `--version <vX.Y.Z>`. Pinning a version allows a reinstall or downgrade. Every install verifies the original asset name and hash against `SHA256SUMS` from the same release. Windows saves the old binary as `hmh.exe.old` and tries to remove it on the next launch, except during `--check`. See [Update the CLI](./INSTALL.en.md#update-the-cli).
+
 ### 2. Optionally sync global rules and six skills
 
 Only proceed when you want to change a host. Remote sources require Git. Skip `add` if you already registered this source. The example checks Codex in copy mode. For another host, use its `--host` value from the table.
@@ -60,6 +92,12 @@ Only proceed when you want to change a host. Remote sources require Git. Skip `a
 hmh source add upstream https://github.com/Saktawdi/hello-my-harness.git
 hmh source use upstream
 hmh global status --host codex --copy-global
+```
+
+Preview the read-only plan before syncing. It labels each item `create`, `keep`, `conflict`, or `backup_and_replace`:
+
+```bash
+hmh global sync --host codex --dry-run
 ```
 
 Sync only if there are no `CONFLICT` entries. The default preserves existing files.
@@ -101,7 +139,7 @@ global/           Global rules shared by all hosts
 skills/           Six on-demand workflows
 templates/        Project rules and documentation templates
 scripts/          Offline installation and project setup
-crates/hmh-core/  Sources, host sync, project management, and UAT
+crates/hmh-core/  Sources, host sync, project management, UAT, and CLI updates
 crates/hmh-cli/   Entry point for the hmh CLI
 INSTALL.md        Installation, conflicts, rollback, and automation
 ```
@@ -110,11 +148,11 @@ INSTALL.md        Installation, conflicts, rollback, and automation
 
 The [installation guide](./INSTALL.md) covers script options, project setup, conflicts, rollback, and automation. See also the [change workflow](./docs/change-workflow.md) and [sample Codex configuration](./config/codex.config.toml.example). These references are in Chinese.
 
-To use [hmh-core](./crates/hmh-core/) from another Rust project, pin a published Git tag in `Cargo.toml` and start with `hmh_core::Engine`. This example works once the `v0.1.2` tag is available.
+To use [hmh-core](./crates/hmh-core/) from another Rust project, pin a published Git tag in `Cargo.toml` and start with `hmh_core::Engine`. The update API lives in `hmh_core::update`. This example works once the `v0.1.3` tag is available.
 
 ```toml
 [dependencies]
-hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.2" }
+hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.3" }
 ```
 
 ## License

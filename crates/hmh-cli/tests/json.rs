@@ -6,19 +6,23 @@ use std::{
 };
 
 fn run(home: &Path, dir: &Path, args: &[&str], code: i32) -> Value {
+    run_with_format(home, dir, args, code, true)
+}
+
+fn run_with_format(home: &Path, dir: &Path, args: &[&str], code: i32, compact: bool) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_hmh"))
         .env("USERPROFILE", home)
         .env("HOME", home)
         .env("LOCALAPPDATA", home.join("local"))
         .current_dir(dir)
         .args(args)
-        .arg("--json")
+        .args(compact.then_some("--json"))
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert!(output.stderr.is_empty());
     let text = String::from_utf8(output.stdout).unwrap();
-    assert_eq!(text.lines().count(), 1);
+    assert_eq!(text.lines().count() == 1, compact);
     assert!(!text.contains("bad-arg-probe"));
     let response: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
@@ -32,10 +36,61 @@ fn run(home: &Path, dir: &Path, args: &[&str], code: i32) -> Value {
 }
 
 #[test]
+fn explain_is_case_insensitive_read_only_and_separates_command_and_error_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    for (code, exit) in [
+        ("err_CHECKsum", 4),
+        ("SECRET_MISSING", 2),
+        ("err_conflict", 3),
+        ("ERR_IO", 1),
+    ] {
+        let receipt = run(dir, dir, &["explain", code], 0);
+        assert_eq!(receipt["code"], code.to_ascii_uppercase());
+        assert_eq!(receipt["exit_code"], exit);
+        assert!(receipt["meaning"].is_string() && receipt["suggestions"].is_array());
+        assert_eq!(
+            receipt,
+            run_with_format(dir, dir, &["explain", code], 0, false)
+        );
+    }
+    assert_eq!(
+        run(dir, dir, &["explain", "bad-arg-probe"], 1)["code"],
+        "ERR_ARGUMENTS"
+    );
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+}
+
+#[test]
 fn non_tty_and_cli_guardrails() {
     let temp = tempfile::tempdir().unwrap();
     let call = |args: &[&str], code| run(temp.path(), temp.path(), args, code);
     assert_eq!(call(&["uat", "edit"], 2)["code"], "ERR_TTY_REQUIRED");
+    let remote = "http://192.168.1.2:9222";
+    for args in [
+        [
+            "uat",
+            "edit",
+            "--origin",
+            "https://example.invalid",
+            "--cdp",
+            remote,
+        ],
+        [
+            "uat",
+            "wait-login",
+            "--success-url",
+            "/done",
+            "--cdp",
+            remote,
+        ],
+    ] {
+        assert_eq!(call(&args, 4)["code"], "ERR_ORIGIN");
+    }
+    assert_eq!(
+        call(&["uat", "inject", "--restore-storage", "--cdp", remote], 4)["code"],
+        "ERR_ORIGIN"
+    );
     call(
         &[
             "uat",
@@ -281,8 +336,39 @@ fn json_project_and_uat_round_trip() {
     for cmd in ["test", "use", "sync"] {
         call(&["source", cmd, "local"], 0);
     }
+    let preview = [
+        "global",
+        "sync",
+        "--host",
+        "codex",
+        "--dry-run",
+        "--copy-global",
+    ];
+    let first = call(&preview, 0);
+    assert_eq!(first["host"], "codex");
+    assert_eq!(first["dry_run"], true);
+    assert_eq!(first["blocked"], false);
+    assert!(
+        first["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["action"] == "create")
+    );
+    assert!(!home.join(".agents").exists() && !home.join(".codex").exists());
+    assert!(!home.join(".hello-my-harness/backups").exists());
     call(&["global", "sync", "--copy-global"], 0);
     fs::write(home.join(".codex/AGENTS.md"), "human").unwrap();
+    let blocked = call(&preview, 0);
+    assert_eq!(blocked["blocked"], true);
+    assert_eq!(blocked["plan"][0]["action"], "conflict");
+    let mut replace = preview.to_vec();
+    replace.push("--replace-global");
+    let allowed = call(&replace, 0);
+    assert_eq!(allowed["blocked"], false);
+    assert_eq!(allowed["plan"][0]["action"], "backup_and_replace");
+    assert_eq!(allowed["plan"][1]["action"], "keep");
+    assert_eq!(fs::read(home.join(".codex/AGENTS.md")).unwrap(), b"human");
     call(&["global", "sync", "--copy-global"], 3);
     call(&["global", "sync", "--copy-global", "--replace-global"], 0);
     call(&["global", "status", "--copy-global"], 0);
@@ -304,7 +390,18 @@ fn json_project_and_uat_round_trip() {
         ],
         0,
     );
-    for cmd in ["status", "list", "diff", "upgrade"] {
+    let status = call(&["project", "status"], 0);
+    assert_eq!(status["budget"]["level"], "OK");
+    assert_eq!(
+        status["budget"]["bytes"],
+        fs::metadata(repo.join("AGENTS.md")).unwrap().len()
+    );
+    assert_eq!(status["budget"]["files"][0][0], "AGENTS.md");
+    assert_eq!(
+        run_with_format(&home, &repo, &["project", "status"], 0, false),
+        status
+    );
+    for cmd in ["list", "diff", "upgrade"] {
         call(&["project", cmd], 0);
     }
     call(&["source", "remove", "local"], 3);
@@ -364,7 +461,14 @@ fn json_project_and_uat_round_trip() {
             .success()
     );
     fs::write(&note, "public").unwrap();
-    assert_eq!(call(&["preflight"], 4)["code"], "ERR_PREFLIGHT");
+    let blocked = call(&["preflight"], 4);
+    assert_eq!(blocked["code"], "ERR_PREFLIGHT");
+    let issue = &blocked["params"]["issues"][0];
+    assert_eq!(issue["path"], "tracked.md");
+    assert_eq!(issue["line"], 1);
+    assert_eq!(issue["rule"], "PRIVATE_SOURCE");
+    assert!(issue["summary"].as_str().unwrap().contains("[REDACTED:"));
+    assert!(!blocked.to_string().contains("local seed"));
     assert!(
         Command::new("git")
             .current_dir(&repo)
@@ -374,7 +478,27 @@ fn json_project_and_uat_round_trip() {
             .success()
     );
     assert_eq!(call(&["preflight"], 0)["scanned"], 1);
-    call(&["flywheel"], 0);
+    let lessons = repo.join("LESSONS.md");
+    let original = fs::read(&lessons).unwrap();
+    fs::write(&lessons, "- first\n- second\n- third\n").unwrap();
+    let batch = call(&["flywheel"], 0);
+    assert_eq!(batch["entries"], 3);
+    let first = batch["candidates"][0]["id"].as_str().unwrap();
+    let third = batch["candidates"][2]["id"].as_str().unwrap();
+    let args = ["flywheel", "--selected", first, "--selected", third];
+    let selected = call(&args, 0);
+    assert_eq!(selected["entries"], 2);
+    assert!(!selected["diff"].as_str().unwrap().contains("second"));
+    let mut export = args.to_vec();
+    export.extend(["--export", "selection.md"]);
+    call(&export, 0);
+    assert_eq!(
+        fs::read_to_string(repo.join("selection.md")).unwrap(),
+        "- first\n- third\n"
+    );
+    assert_eq!(call(&["flywheel"], 0)["candidates"][0]["text"], "second");
+    assert_eq!(call(&args, 3)["code"], "ERR_DRIFT_CONFLICT");
+    fs::write(lessons, original).unwrap();
     call(&["project", "eject"], 0);
     call(&["source", "remove", "local"], 0);
     assert!(repo.join("uat-report/archive").exists());

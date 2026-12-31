@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "hmh-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "clap",
@@ -826,7 +826,7 @@ dependencies = [
 
 [[package]]
 name = "hmh-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aes",
  "aes-gcm",

@@ -250,8 +250,13 @@ pub(crate) fn atomic(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     if replace {
-        if let Ok(m) = fs::metadata(path) {
-            tmp.as_file().set_permissions(m.permissions())?;
+        // The destination may have changed while the temporary file was flushed.
+        guard(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(m) if is_link(&m) => return Err(Code::ErrUnsafePath.into()),
+            Ok(m) => tmp.as_file().set_permissions(m.permissions())?,
+            Err(e) if e.kind() == ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
         tmp.persist(path).map_err(|e| e.error)?;
     } else {

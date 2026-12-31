@@ -257,6 +257,12 @@ impl Project {
 }
 
 impl Engine {
+    pub(crate) fn current_instruction_budget(&self, path: &Path) -> Result<Budget> {
+        let root = git::root(path).unwrap_or_else(|_| path.to_owned());
+        let (limit, fallbacks) = self.instruction_settings();
+        instruction_budget(&root, path, limit, &fallbacks)
+    }
+
     fn check_instructions(&self, path: &Path, proposed: Option<u64>) -> Result<Budget> {
         let root = git::root(path).unwrap_or_else(|_| path.to_owned());
         let (limit, fallbacks) = self.instruction_settings();
@@ -447,10 +453,16 @@ impl Engine {
             .ok_or(Code::ErrProjectMissing)?;
         let src = self.config()?.source(Some(&p.source_id))?.root(self)?;
         let differences: Vec<_> = p.changes(&src, diff)?.into_iter().map(|v| v.0).collect();
-        Ok(
-            json!({"baseline_commit":p.baseline_commit,"latest_commit":revision(&src)?,"slots":p.slots,
-            "mode":p.mode,"version_ssot":p.version_ssot,"files":differences}),
-        )
+        let budget = self.current_instruction_budget(&path)?;
+        let mut report = json!({
+            "baseline_commit":p.baseline_commit, "latest_commit":revision(&src)?, "slots":p.slots,
+            "mode":p.mode, "version_ssot":p.version_ssot, "files":differences, "budget":budget
+        });
+        // Status reports overruns without triggering the doctor/init LIMIT gate.
+        if budget.level == Level::Limit {
+            report["budget"]["level"] = json!("OVER");
+        }
+        Ok(report)
     }
 
     pub fn project_upgrade(&self, path: &Path) -> Result<Value> {

@@ -1,7 +1,7 @@
 use crate::{Code, Result, registry::canonical};
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     thread,
@@ -185,44 +185,261 @@ pub(crate) fn tracked(repo: &Path, path: &str) -> Result<bool> {
     Ok(!run(repo, &["--literal-pathspecs", "ls-files", "-z", "--", path])?.is_empty())
 }
 
-pub(crate) fn ignored(repo: &Path, path: &str) -> Result<bool> {
-    match text(
-        repo,
-        &[
-            "-c",
-            "core.excludesFile=/dev/null",
-            "-c",
-            "core.quotePath=false",
-            "check-ignore",
-            "-v",
-            "--",
-            path,
-        ],
-    ) {
-        Ok(m) => {
-            let meta = m.split_once('\t').ok_or(Code::ErrGit)?.0;
-            let (source_line, pattern) = meta.rsplit_once(':').ok_or(Code::ErrGit)?;
-            let source = source_line.rsplit_once(':').ok_or(Code::ErrGit)?.0;
-            if path == "uat-report/" && source != ".gitignore" && source != ".git/info/exclude" {
-                // Linked worktrees can report an absolute path to the common exclude file.
-                let expected = excludes(repo)?;
-                if canonical(&repo.join(source))
-                    .ok()
-                    .zip(canonical(&expected).ok())
-                    .is_none_or(|(actual, expected)| actual != expected)
-                {
-                    return Ok(false);
-                }
+#[derive(Debug)]
+struct IgnoreMatch {
+    source: PathBuf,
+    pattern: String,
+}
+
+fn ignore_match(
+    repo: &Path,
+    path: &str,
+    global_config: Option<&Path>,
+) -> Result<Option<IgnoreMatch>> {
+    let mut args = vec!["check-ignore", "--verbose", "-z", "--stdin"];
+    if global_config.is_none() {
+        // An empty value disables user-wide excludes on every supported host.
+        args.splice(0..0, ["-c", "core.excludesFile="]);
+    }
+    let mut cmd = command(repo, &args);
+    let mut input = tempfile::tempfile()?;
+    input.write_all(path.as_bytes())?;
+    input.write_all(&[0])?;
+    input.seek(SeekFrom::Start(0))?;
+    cmd.stdin(Stdio::from(input));
+    if let Some(config) = global_config {
+        cmd.env("GIT_CONFIG_GLOBAL", config);
+    }
+    match read_command(cmd, |mut stdout| {
+        let mut bytes = Vec::new();
+        stdout.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }) {
+        Ok(output) => {
+            let output = output.strip_suffix(&[0]).ok_or(Code::ErrGit)?;
+            let fields: Vec<_> = output.split(|&byte| byte == 0).collect();
+            if fields.len() != 4 || fields[1].is_empty() {
+                return Err(Code::ErrGit.into());
             }
-            Ok(!pattern.starts_with('!')
-                && !pattern.is_empty()
-                && (path != "uat-report/"
-                    || matches!(
-                        pattern,
-                        "/uat-report/" | "uat-report/" | "uat-report" | "/uat-report"
-                    )))
+            let source = std::str::from_utf8(fields[0]).map_err(|_| Code::ErrGit)?;
+            let pattern = std::str::from_utf8(fields[2])
+                .map_err(|_| Code::ErrGit)?
+                .replace('\\', "/");
+            Ok(Some(IgnoreMatch {
+                source: PathBuf::from(source.replace('\\', "/")),
+                pattern: pattern.trim_end_matches(char::is_whitespace).to_owned(),
+            }))
         }
-        Err(e) if e.params["exit"] == 1 => Ok(false),
-        Err(e) => Err(e),
+        Err(error) if error.params["exit"] == 1 => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn source_is_local(repo: &Path, source: &Path) -> bool {
+    let path = if source.is_absolute() {
+        source.to_owned()
+    } else {
+        repo.join(source)
+    };
+    let expected = [
+        canonical(&repo.join(".gitignore")).ok(),
+        excludes(repo).ok().and_then(|path| canonical(&path).ok()),
+    ];
+    canonical(&path)
+        .ok()
+        .is_some_and(|actual| expected.iter().flatten().any(|p| *p == actual))
+}
+
+fn whole_report_directory(pattern: &str) -> bool {
+    matches!(
+        pattern.trim_end_matches(char::is_whitespace),
+        "/uat-report/"
+            | "uat-report/"
+            | "uat-report"
+            | "/uat-report"
+            | "**/uat-report/"
+            | "**/uat-report"
+    )
+}
+
+fn safe_report_pattern(pattern: &str) -> Option<&str> {
+    matches!(
+        pattern,
+        "/uat-report/"
+            | "uat-report/"
+            | "uat-report"
+            | "/uat-report"
+            | "**/uat-report/"
+            | "**/uat-report"
+            | "uat-report/*"
+            | "/uat-report/*"
+            | "**/uat-report/*"
+            | "!/uat-report/"
+            | "!uat-report/"
+    )
+    .then_some(pattern)
+}
+
+fn report_ignore_error(repo: &Path, matched: Option<&IgnoreMatch>) -> crate::Error {
+    let reason = match matched {
+        None => "NO_MATCH",
+        Some(found) if !source_is_local(repo, &found.source) => "SOURCE_NOT_REPO_LOCAL",
+        Some(_) => "PATTERN_TOO_NARROW",
+    };
+    let pattern = matched
+        .and_then(|found| safe_report_pattern(&found.pattern))
+        .unwrap_or_default();
+    Code::ErrUatNotGitignored.with(serde_json::json!({
+        "reason": reason,
+        "pattern": pattern,
+    }))
+}
+
+pub(crate) fn ignored(repo: &Path, path: &str) -> Result<bool> {
+    let Some(found) = ignore_match(repo, path, None)? else {
+        return Ok(false);
+    };
+    if path == "uat-report/" {
+        return Ok(source_is_local(repo, &found.source)
+            && !found.pattern.starts_with('!')
+            && whole_report_directory(&found.pattern));
+    }
+    Ok(!found.pattern.starts_with('!') && !found.pattern.is_empty())
+}
+
+pub(crate) fn require_report_ignored(repo: &Path) -> Result<()> {
+    require_report_ignored_with_config(repo, None)
+}
+
+fn require_report_ignored_with_config(repo: &Path, global_config: Option<&Path>) -> Result<()> {
+    let matched = ignore_match(repo, "uat-report/", global_config)?;
+    let allowed = matched.as_ref().is_some_and(|found| {
+        source_is_local(repo, &found.source)
+            && !found.pattern.starts_with('!')
+            && whole_report_directory(&found.pattern)
+    });
+    if allowed {
+        return Ok(());
+    }
+
+    Err(report_ignore_error(repo, matched.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "-q", "--template="])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        dir
+    }
+
+    #[test]
+    fn report_ignore_accepts_only_local_whole_directory_rules() {
+        let dir = repo();
+        for (pattern, newline) in [
+            ("/uat-report/", "\n"),
+            ("uat-report/", "\r\n"),
+            ("uat-report", "\n"),
+            ("/uat-report", "\r\n"),
+            ("**/uat-report/", "\n"),
+            ("**/uat-report", "\r\n"),
+            ("uat-report/   ", "\r\n"),
+        ] {
+            fs::write(dir.path().join(".gitignore"), format!("{pattern}{newline}")).unwrap();
+            require_report_ignored(dir.path())
+                .unwrap_or_else(|error| panic!("{pattern:?}: {error:?} {:#}", error.params));
+            assert!(ignored(dir.path(), "uat-report/").unwrap());
+        }
+
+        for pattern in [
+            "",
+            "uat-report/*",
+            "!uat-report/",
+            "/uat-report/\n!/uat-report/",
+        ] {
+            fs::write(dir.path().join(".gitignore"), pattern).unwrap();
+            let error = require_report_ignored(dir.path()).unwrap_err();
+            assert_eq!(error.code, Code::ErrUatNotGitignored);
+            assert!(
+                matches!(
+                    error.params["reason"].as_str(),
+                    Some("NO_MATCH" | "PATTERN_TOO_NARROW")
+                ),
+                "{pattern:?}: {}",
+                error.params
+            );
+            assert!(
+                !error
+                    .params
+                    .to_string()
+                    .contains(dir.path().to_str().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn report_ignore_accepts_repository_info_exclude_and_blocks_user_excludes() {
+        let dir = repo();
+        let local = excludes(dir.path()).unwrap();
+        fs::create_dir_all(local.parent().unwrap()).unwrap();
+        fs::write(&local, "/uat-report/\n").unwrap();
+        require_report_ignored(dir.path()).unwrap();
+        let global = dir.path().join("user-ignore");
+        let config = dir.path().join("global.gitconfig");
+        fs::write(&global, "/uat-report/\n").unwrap();
+        fs::write(&local, "/uat-report/*\n").unwrap();
+        assert_eq!(
+            require_report_ignored(dir.path()).unwrap_err().params["reason"],
+            "PATTERN_TOO_NARROW"
+        );
+        fs::remove_file(&local).unwrap();
+        fs::write(
+            &config,
+            format!(
+                "[core]\n\texcludesFile = {}\n",
+                global.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            require_report_ignored_with_config(dir.path(), Some(&config))
+                .unwrap_err()
+                .params["reason"],
+            "SOURCE_NOT_REPO_LOCAL"
+        );
+        let user_match = IgnoreMatch {
+            source: global,
+            pattern: "/uat-report/".into(),
+        };
+        assert!(!source_is_local(dir.path(), &user_match.source));
+        let error = report_ignore_error(dir.path(), Some(&user_match));
+        assert_eq!(error.params["reason"], "SOURCE_NOT_REPO_LOCAL");
+        assert!(
+            !error
+                .params
+                .to_string()
+                .contains(dir.path().to_str().unwrap())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn source_comparison_accepts_absolute_backslash_paths() {
+        let dir = repo();
+        fs::write(dir.path().join(".gitignore"), "/uat-report/\n").unwrap();
+        let source = canonical(&dir.path().join(".gitignore")).unwrap();
+        assert!(source_is_local(dir.path(), &source));
+        assert!(source_is_local(
+            dir.path(),
+            Path::new(&source.to_string_lossy().replace('/', "\\"))
+        ));
     }
 }

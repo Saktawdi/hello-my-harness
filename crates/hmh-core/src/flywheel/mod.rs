@@ -7,7 +7,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::TextDiff;
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 use zeroize::Zeroizing;
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,6 +20,29 @@ pub struct Options {
     pub export: Option<std::path::PathBuf>,
     pub apply: Option<String>,
     pub checkout: Option<std::path::PathBuf>,
+    /// IDs from a read-only preview. Omit for the full batch, pass [] to select none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<Vec<String>>,
+}
+
+fn candidate_text(raw: &str, terms: &[String]) -> Option<String> {
+    let mut text = scrub(raw, terms);
+    if text.contains("<!--") {
+        return None;
+    }
+    if text.contains(['<', '>']) {
+        // Removing markup can turn a placeholder into a literal credential.
+        let plain = Zeroizing::new(text.replace(['<', '>'], ""));
+        text = scrub(&plain, terms);
+    }
+    if text.trim().is_empty()
+        || text == "[REDACTED:PRIVATE_SOURCE]"
+        || text.contains("```")
+        || text.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(text)
 }
 
 fn visit_rows(file: &Path, visit: &mut impl FnMut(String, &str)) -> Result<()> {
@@ -68,43 +95,68 @@ pub(crate) fn visit_lessons(
 }
 
 impl Engine {
+    /// With neither `export` nor `apply`, list sanitized `candidates` and preview
+    /// the selected patch without changing the source or the project registry.
     pub fn flywheel(&self, opts: Options) -> Result<Value> {
-        if opts.export.is_some() && opts.apply.is_some() {
+        let writing = opts.apply.is_some() || opts.export.is_some();
+        let selected = opts
+            .selected
+            .map(|ids| ids.into_iter().collect::<BTreeSet<_>>());
+        if opts.export.is_some() && opts.apply.is_some()
+            || writing && selected.as_ref().is_some_and(BTreeSet::is_empty)
+        {
             return Err(Code::ErrArguments.into());
         }
-        let _lock = (opts.apply.is_some() || opts.export.is_some())
-            .then(|| self.lock())
-            .transpose()?;
+        let _lock = writing.then(|| self.lock()).transpose()?;
         let cfg = self.config()?;
         let source = cfg.source(None)?;
         let terms = all_private_terms(self, &cfg.sources)?;
         let mut registry = self.projects()?;
-        let mut entries = BTreeSet::new();
+        // Sort by the same scrubbed text as the legacy Markdown batch. Never
+        // send a fingerprint of an unsanitized source row to a client.
+        let mut entries = BTreeMap::new();
         let mut skipped = 0;
         for p in &mut registry.projects {
             let Some(rel) = &p.slots.lessons else {
                 continue;
             };
             let found = visit_lessons(&p.path, rel, |fingerprint, raw| {
-                if !p.lessons_seen.insert(fingerprint) {
+                if p.lessons_seen.contains(&fingerprint) {
                     return;
                 }
-                let clean = scrub(raw, &terms);
-                if clean == "[REDACTED:PRIVATE_SOURCE]"
-                    || clean.contains("```")
-                    || clean.contains("<!--")
-                    || clean.chars().any(|c| c.is_control())
-                {
+                let Some(text) = candidate_text(raw, &terms) else {
                     skipped += 1;
                     return;
+                };
+                let id = hash(&text);
+                if selected.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                    return;
                 }
-                entries.insert(format!("- {}", clean.replace(['<', '>'], "")));
+                entries.insert(text, id);
+                // All rows yielding the same candidate are consumed together,
+                // but only if the export/apply transaction actually commits.
+                if writing {
+                    p.lessons_seen.insert(fingerprint);
+                }
             })?;
             if !found {
                 skipped += 1;
             }
         }
-        let markdown = entries.iter().map(|s| format!("{s}\n")).collect::<String>();
+        if selected
+            .as_ref()
+            .is_some_and(|ids| ids.len() != entries.len())
+        {
+            return Err(Code::ErrDriftConflict.with(json!({"item":"selected"})));
+        }
+        let markdown = entries
+            .keys()
+            .map(|s| format!("- {s}\n"))
+            .collect::<String>();
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|(text, id)| json!({"id":id,"text":text}))
+            .collect();
         let root = if let Some(ref dir) = opts.checkout {
             let path = canonical(dir)?;
             if source.kind != Kind::Git
@@ -205,7 +257,7 @@ impl Engine {
             )?;
         }
         Ok(
-            json!({"entries":entries.len(),"skipped":skipped,"diff":diff,"preview":preview,
+            json!({"entries":entries.len(),"candidates":candidates,"skipped":skipped,"diff":diff,"preview":preview,
             "writable":writable,"applied":opts.apply.is_some(),"exported":opts.export.is_some()}),
         )
     }

@@ -62,11 +62,15 @@ fn private_terms(engine: &Engine, s: &Source) -> Result<Vec<String>> {
         .collect())
 }
 
+fn normalize_private(text: &str) -> Zeroizing<String> {
+    Zeroizing::new(text.replace("\\\\", "/").replace('\\', "/").to_lowercase())
+}
+
 fn private_match(text: &str, terms: &[String]) -> bool {
     if terms.is_empty() {
         return false;
     }
-    let normalized = Zeroizing::new(text.replace("\\\\", "/").replace('\\', "/").to_lowercase());
+    let normalized = normalize_private(text);
     terms.iter().any(|needle| normalized.contains(needle))
 }
 
@@ -85,7 +89,44 @@ pub(crate) fn scrub(line: &str, terms: &[String]) -> String {
     PATH.replace_all(&text, "[REDACTED:PATH]").into_owned()
 }
 
-fn inspect(bytes: &[u8], terms: &[String], hits: &mut BTreeSet<&'static str>) {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Rule {
+    AbsolutePath,
+    PlaintextCredential,
+    PrivateSource,
+    UnsafePath,
+    ErrUatNotGitignored,
+}
+
+impl Rule {
+    fn issue(self, path: &str, line: usize) -> Value {
+        // Even an apparently harmless excerpt may include part of a credential.
+        let summary = match self {
+            Self::AbsolutePath => "[REDACTED:PATH] 请改用相对路径",
+            Self::PlaintextCredential => "[REDACTED:SECRET] 请移除明文凭据",
+            Self::PrivateSource => "[REDACTED:PRIVATE_SOURCE] 请移除私有来源信息",
+            Self::UnsafePath => "[REDACTED:PATH] 无法安全访问父目录",
+            Self::ErrUatNotGitignored => "请忽略验收目录并确保其未被跟踪",
+        };
+        json!({"code":self, "file":path, "path":path, "line":line, "rule":self, "summary":summary})
+    }
+}
+
+// Merge identical findings from the index and worktree, retaining distinct
+// lines and rules. Count only the newlines since the previous match.
+type Hits = BTreeSet<(usize, Rule)>;
+
+fn record_lines(hits: &mut Hits, rule: Rule, text: &str, starts: impl Iterator<Item = usize>) {
+    let (mut offset, mut line) = (0, 1);
+    for start in starts {
+        line += text[offset..start].bytes().filter(|&b| b == b'\n').count();
+        hits.insert((line, rule));
+        offset = start;
+    }
+}
+
+fn inspect(bytes: &[u8], terms: &[String], hits: &mut Hits) {
     // Windows tools can write UTF-16 text with a byte order mark.
     let wide;
     let utf8;
@@ -107,14 +148,28 @@ fn inspect(bytes: &[u8], terms: &[String], hits: &mut BTreeSet<&'static str>) {
         utf8 = String::from_utf8_lossy(bytes);
         utf8.as_ref()
     };
-    if PATH.is_match(decoded) {
-        hits.insert("ABSOLUTE_PATH");
+    // Match across line breaks, e.g. a credential assignment split after '='.
+    for (rule, pattern) in [
+        (Rule::AbsolutePath, &*PATH),
+        (Rule::PlaintextCredential, &*SECRET),
+    ] {
+        record_lines(
+            hits,
+            rule,
+            decoded,
+            pattern.find_iter(decoded).map(|m| m.start()),
+        );
     }
-    if SECRET.is_match(decoded) {
-        hits.insert("PLAINTEXT_CREDENTIAL");
-    }
-    if private_match(decoded, terms) {
-        hits.insert("PRIVATE_SOURCE");
+    if !terms.is_empty() {
+        let normalized = normalize_private(decoded);
+        for term in terms {
+            record_lines(
+                hits,
+                Rule::PrivateSource,
+                &normalized,
+                normalized.match_indices(term).map(|(i, _)| i),
+            );
+        }
     }
 }
 
@@ -131,20 +186,22 @@ impl Engine {
         };
         let mut issues = Vec::new();
         if !git::ignored(&repo, "uat-report/")? || git::tracked(&repo, "uat-report")? {
-            issues.push(json!({"code":"ERR_UAT_NOT_GITIGNORED"}));
+            // Path-only findings are anchored at line 1.
+            issues.push(Rule::ErrUatNotGitignored.issue("uat-report/", 1));
         }
         let dir = repo.clone();
         let (scanned, issues) = git::visit_index(
             &repo,
             (0usize, issues),
             move |(scanned, issues), path, blob| {
-                let mut hits = BTreeSet::new();
+                let mut hits = Hits::new();
                 inspect(path.as_bytes(), &terms, &mut hits);
+                let display = if hits.is_empty() { path } else { "[REDACTED]" };
                 if let Some(content) = blob {
                     inspect(content, &terms, &mut hits);
                     let file = dir.join(path);
                     if crate::registry::guard(file.parent().ok_or(Code::ErrUnsafePath)?).is_err() {
-                        hits.insert("UNSAFE_PATH");
+                        hits.insert((1, Rule::UnsafePath));
                     } else if crate::registry::present(&file)? {
                         let meta = fs::symlink_metadata(&file)?;
                         if is_link(&meta) {
@@ -167,13 +224,8 @@ impl Engine {
                     }
                 }
                 *scanned += 1;
-                for code in hits {
-                    let display = if private_match(path, &terms) || sensitive(path) {
-                        "[REDACTED]"
-                    } else {
-                        path
-                    };
-                    issues.push(json!({"code":code,"file":display}));
+                for (line, rule) in hits {
+                    issues.push(rule.issue(display, line));
                 }
                 Ok(())
             },

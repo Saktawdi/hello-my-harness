@@ -194,6 +194,61 @@ fn byte_budget_uses_one_document_per_level_and_two_separators() {
 }
 
 #[test]
+fn project_status_reports_the_effective_chain_even_over_budget() {
+    let l = Lab::new();
+    l.source();
+    let child = l.repo.join("nested");
+    l.engine.project_init(&child, Init::default()).unwrap();
+    let config = l.engine.home.join(".codex/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        &config,
+        "project_doc_max_bytes = 40\nproject_doc_fallback_filenames = ['RULES.md']\n",
+    )
+    .unwrap();
+    fs::write(l.repo.join("RULES.md"), "€").unwrap();
+    let leaf = child.join("AGENTS.override.md");
+    fs::write(&leaf, "ok").unwrap();
+    let status = l.engine.project_status(&child, false).unwrap();
+    for key in [
+        "baseline_commit",
+        "latest_commit",
+        "slots",
+        "mode",
+        "version_ssot",
+        "files",
+    ] {
+        assert!(status.get(key).is_some());
+    }
+    assert_eq!(
+        status["budget"],
+        serde_json::json!({
+            "level":"OK", "bytes":7, "limit":40, "warning":10,
+            "files":[["RULES.md",3],["nested/AGENTS.override.md",2]]
+        })
+    );
+    fs::write(&leaf, "x".repeat(35)).unwrap();
+    assert_eq!(
+        l.engine.project_status(&child, true).unwrap()["budget"]["level"],
+        "WARN"
+    );
+    fs::write(&leaf, "x".repeat(36)).unwrap();
+    let status = l.engine.project_status(&child, false).unwrap();
+    assert_eq!(status["budget"]["bytes"], 41);
+    assert_eq!(status["budget"]["level"], "OVER");
+    let budget: project::Budget = serde_json::from_value(status["budget"].clone()).unwrap();
+    assert_eq!(budget.level, Level::Limit);
+    let gate = l.engine.doctor(&child).unwrap_err();
+    assert_eq!(gate.code, Code::ErrBudget);
+    assert_eq!(gate.params["instructions"]["level"], "LIMIT");
+    fs::write(config, "project_doc_max_bytes = 0\n").unwrap();
+    assert_eq!(
+        l.engine.project_status(&child, false).unwrap()["budget"]["level"],
+        "DISABLED"
+    );
+}
+
+#[test]
 fn init_and_upgrade_check_the_proposed_path_chain_before_writing() {
     let l = Lab::new();
     l.source();
@@ -375,7 +430,12 @@ fn uat_gate_schema_launchers_redaction_and_archive() {
     let init = || l.engine.uat_init(&l.repo, Some("shop-demo"));
     for pattern in ["", "/uat-report/*\n", "/uat-report/\n!/uat-report/\n"] {
         fs::write(l.repo.join(".gitignore"), pattern).unwrap();
-        assert_eq!(init().unwrap_err().code, Code::ErrUatNotGitignored);
+        let error = init().unwrap_err();
+        assert_eq!(error.code, Code::ErrUatNotGitignored);
+        assert!(matches!(
+            error.params["reason"].as_str(),
+            Some("NO_MATCH" | "PATTERN_TOO_NARROW")
+        ));
         assert!(!l.repo.join("uat-report").exists());
     }
     fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
@@ -560,6 +620,54 @@ fn preflight_reads_index_even_when_worktree_is_clean() {
 }
 
 #[test]
+fn preflight_reports_lines_and_safe_summaries_across_index_and_worktree() {
+    let l = Lab::new();
+    l.source();
+    let gate = l.engine.preflight(&l.repo).unwrap_err();
+    let issue = &gate.params["issues"][0];
+    assert_eq!(issue["code"], "ERR_UAT_NOT_GITIGNORED");
+    assert_eq!(issue["path"], "uat-report/");
+    assert_eq!(issue["line"], 1);
+
+    fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
+    let note = l.repo.join("notes.md");
+    let base = "标题\r\npassword =\r\n \"canary phrase\"\r\n/home/example/demo private-harness-fixture\r\n";
+    fs::write(&note, base).unwrap();
+    let private_name = "token=hidden-filename.md";
+    fs::write(l.repo.join(private_name), "clean").unwrap();
+    native(&l.repo, &["add", "--", "notes.md", private_name]);
+    fs::write(note, format!("{base}token=worktree-probe\n")).unwrap();
+    let err = l.engine.preflight(&l.repo).unwrap_err();
+    assert_eq!(err.code, Code::ErrPreflight);
+    let issues = err.params["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 5);
+    for (issue, (path, line, rule)) in issues.iter().zip([
+        ("notes.md", 2, "PLAINTEXT_CREDENTIAL"),
+        ("notes.md", 4, "ABSOLUTE_PATH"),
+        ("notes.md", 4, "PRIVATE_SOURCE"),
+        ("notes.md", 5, "PLAINTEXT_CREDENTIAL"),
+        ("[REDACTED]", 1, "PLAINTEXT_CREDENTIAL"),
+    ]) {
+        assert_eq!(issue["file"], path);
+        assert_eq!(issue["path"], path);
+        assert_eq!(issue["line"], line);
+        assert_eq!(issue["code"], rule);
+        assert_eq!(issue["rule"], rule);
+        let summary = issue["summary"].as_str().unwrap();
+        assert!(summary.contains("[REDACTED:") && summary.len() < 100);
+    }
+    for probe in [
+        "canary",
+        "worktree-probe",
+        "hidden-filename",
+        "/home/example",
+        "private-harness-fixture",
+    ] {
+        assert!(!err.params.to_string().contains(probe));
+    }
+}
+
+#[test]
 fn preflight_blocks_private_remote_metadata_without_using_the_network() {
     let l = Lab::new();
     l.source();
@@ -693,6 +801,74 @@ fn global_sync_link_mode_is_idempotent_and_rolls_back_only_links() {
     );
     assert!(!registry::present(&rule).unwrap() && !registry::present(&skill).unwrap());
     assert!(l.seed.join("skills/tailor/SKILL.md").is_file());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn dry_run_reports_the_whole_plan_without_writing_or_relinking() {
+    let l = Lab::new();
+    l.source();
+    let lock = l.engine.data.join(".lock");
+    fs::remove_file(&lock).unwrap();
+    let preview = |copy, replace| {
+        l.engine
+            .global_sync_dry_run("codex", copy, replace)
+            .unwrap()
+    };
+    let first = preview(false, false);
+    let plan = first["plan"].as_array().unwrap();
+    assert_eq!(plan.len(), source::SKILLS.len() + 1);
+    assert!(plan.iter().all(|row| row["action"] == "create"));
+    assert_eq!(first["blocked"], false);
+    assert!(!lock.exists());
+    assert!(!l.engine.data.join("backups").exists());
+    assert!(!l.engine.home.join(".codex").exists());
+    assert!(!l.engine.home.join(".agents").exists());
+
+    let installed = l.engine.global_sync("codex", false, false).unwrap();
+    let backup = l
+        .engine
+        .data
+        .join("backups/codex")
+        .join(installed["backup"].as_str().unwrap());
+    let before = fs::read(&backup).unwrap();
+    let skill = l.engine.home.join(".agents/skills/tailor");
+    let target = fs::read_link(&skill).unwrap();
+    let rule = l.engine.home.join(".codex/AGENTS.md");
+    fs::remove_file(&rule).unwrap();
+    fs::write(&rule, "keep my changes").unwrap();
+    let _held = l.engine.lock().unwrap();
+    let blocked = preview(false, false);
+    assert_eq!(blocked["blocked"], true);
+    assert_eq!(
+        blocked["plan"][0],
+        serde_json::json!({"item":"rule", "action":"conflict"})
+    );
+    assert!(
+        blocked["plan"].as_array().unwrap()[1..]
+            .iter()
+            .all(|row| row["action"] == "keep")
+    );
+    let replace = preview(true, true);
+    assert_eq!(replace["blocked"], false);
+    assert!(
+        replace["plan"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["action"] == "backup_and_replace")
+    );
+    assert_eq!(fs::read(&rule).unwrap(), b"keep my changes");
+    assert_eq!(fs::read_link(&skill).unwrap(), target);
+    assert_eq!(fs::read(&backup).unwrap(), before);
+    assert_eq!(l.engine.global_backups("codex").unwrap().len(), 1);
+
+    fs::remove_file(&rule).unwrap();
+    fs::create_dir(&rule).unwrap();
+    let impossible = preview(false, true);
+    assert_eq!(impossible["blocked"], true);
+    assert_eq!(impossible["plan"][0]["action"], "conflict");
+    assert!(rule.is_dir());
 }
 
 #[test]
@@ -929,6 +1105,85 @@ fn flywheel_requires_review_and_deduplicates() {
 }
 
 #[test]
+fn flywheel_selection_binds_review_and_only_consumes_successful_items() {
+    let l = Lab::new();
+    l.source();
+    l.engine.project_init(&l.repo, Init::default()).unwrap();
+    let lessons = l.repo.join("LESSONS.md");
+    let upstream = l.seed.join("LESSONS.md");
+    let registry = l.engine.data.join("projects.json");
+    let before = fs::read(&registry).unwrap();
+    fs::write(
+        &lessons,
+        "- beta\n- alpha token=canary-one\n- alpha token=<canary-two>\n- private-harness-fixture\n",
+    )
+    .unwrap();
+    let legacy: flywheel::Options =
+        serde_json::from_str(r#"{"export":null,"apply":null,"checkout":null}"#).unwrap();
+    let batch = l.engine.flywheel(legacy).unwrap();
+    assert_eq!(batch["entries"], 2);
+    assert_eq!(batch["candidates"][0]["text"], "alpha [REDACTED:SECRET]");
+    assert_eq!(batch["candidates"][1]["text"], "beta");
+    assert!(!batch.to_string().contains("canary"));
+    assert!(!batch.to_string().contains("private-harness-fixture"));
+    let alpha = batch["candidates"][0]["id"].as_str().unwrap().to_owned();
+    let beta = batch["candidates"][1]["id"].as_str().unwrap().to_owned();
+    let select = |ids: Vec<String>| flywheel::Options {
+        selected: Some(ids),
+        ..Default::default()
+    };
+    let none = l.engine.flywheel(select(vec![])).unwrap();
+    assert_eq!(none["entries"], 0);
+    assert_eq!(none["diff"], "");
+    let one = select(vec![alpha.clone(), alpha.clone()]);
+    let preview = l.engine.flywheel(one.clone()).unwrap();
+    assert_eq!(preview["entries"], 1);
+    assert!(!preview.to_string().contains("beta"));
+    assert_ne!(preview["preview"], batch["preview"]);
+    let apply = |review: &Value| flywheel::Options {
+        apply: Some(review["preview"].as_str().unwrap().into()),
+        ..one.clone()
+    };
+    assert_eq!(
+        l.engine.flywheel(apply(&batch)).unwrap_err().code,
+        Code::ErrDriftConflict
+    );
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    assert!(!upstream.exists());
+    l.engine.flywheel(apply(&preview)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&upstream).unwrap(),
+        "# LESSONS\n- alpha [REDACTED:SECRET]\n"
+    );
+    let pending = l.engine.flywheel(Default::default()).unwrap();
+    assert_eq!(pending["entries"], 1);
+    assert_eq!(pending["candidates"][0]["id"], beta);
+    let out = l.repo.join("picked.md");
+    let export = |ids| flywheel::Options {
+        export: Some(out.clone()),
+        ..select(ids)
+    };
+    assert_eq!(
+        l.engine.flywheel(export(vec![])).unwrap_err().code,
+        Code::ErrArguments
+    );
+    assert_eq!(
+        l.engine
+            .flywheel(export(vec![alpha, beta.clone()]))
+            .unwrap_err()
+            .code,
+        Code::ErrDriftConflict
+    );
+    assert!(!out.exists());
+    fs::write(&lessons, "- gamma\n- beta\n").unwrap();
+    l.engine.flywheel(export(vec![beta])).unwrap();
+    assert_eq!(fs::read_to_string(out).unwrap(), "- beta\n");
+    let pending = l.engine.flywheel(Default::default()).unwrap();
+    assert_eq!(pending["entries"], 1);
+    assert_eq!(pending["candidates"][0]["text"], "gamma");
+}
+
+#[test]
 fn read_only_exports_only_new_scrubbed_lessons() {
     let l = Lab::new();
     l.source();
@@ -988,6 +1243,10 @@ fn custom_host_mcp_validation_backup_and_rollback() {
             Ok(())
         })
         .unwrap();
+    let plan = l.engine.global_sync_dry_run("test", true, false).unwrap();
+    assert_eq!(plan["dry_run"], true);
+    assert_eq!(plan["plan"][0]["action"], "create");
+    assert!(!l.engine.home.join("app/RULES.md").exists());
     l.engine.global_sync("test", true, false).unwrap();
     assert!(l.engine.home.join("app/RULES.md").is_file());
     for skill in source::SKILLS {
@@ -1033,13 +1292,110 @@ fn custom_host_mcp_validation_backup_and_rollback() {
 }
 
 #[test]
+fn doctor_reports_runtime_shadow_warnings_without_blocking() {
+    let l = Lab::new();
+    let codex = l.engine.home.join(".codex");
+    let custom = l.engine.home.join("custom-codex");
+    let cli = l.engine.home.join(".gemini/skills/demo");
+    let shared = l.engine.home.join(".gemini/config/skills/demo");
+    let claude = l.engine.home.join(".claude/CLAUDE.md");
+    let nested = l.repo.join("nested");
+    for dir in [
+        &codex,
+        &custom,
+        &cli,
+        &shared,
+        claude.parent().unwrap(),
+        &nested,
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(cli.join("SKILL.md"), "cli").unwrap();
+    fs::write(&claude, "line\r\n".repeat(200)).unwrap();
+    fs::write(l.repo.join("AGENTS.md"), "base").unwrap();
+    assert!(l.engine.runtime_warnings(&nested, &codex).is_empty());
+
+    fs::write(codex.join("AGENTS.override.md"), "").unwrap();
+    fs::write(custom.join("AGENTS.override.md"), "").unwrap();
+    for dir in [&l.repo, &nested] {
+        fs::write(dir.join("AGENTS.override.md"), "override").unwrap();
+    }
+    fs::write(shared.join("SKILL.md"), "shared").unwrap();
+    fs::write(&claude, "line\r\n".repeat(200) + "last").unwrap();
+    let budget = l.engine.current_instruction_budget(&nested).unwrap();
+    let warnings = l.engine.runtime_warnings(&nested, &codex);
+    assert_eq!(warnings.len(), 5);
+    assert!(warnings.iter().all(|v| v["level"] == "warning"));
+    for (scope, file) in [
+        ("global", "~/.codex/AGENTS.override.md"),
+        ("project", "AGENTS.override.md"),
+        ("project", "nested/AGENTS.override.md"),
+    ] {
+        assert!(warnings.iter().any(|w| w["code"] == "CODEX_AGENTS_OVERRIDE"
+            && w["scope"] == scope
+            && w["path"] == file));
+    }
+    let custom_warnings = l.engine.runtime_warnings(&nested, &custom);
+    assert!(
+        custom_warnings
+            .iter()
+            .any(|w| w["code"] == "CODEX_HOME_NON_DEFAULT")
+    );
+    assert!(
+        custom_warnings
+            .iter()
+            .any(|w| w["path"] == "$CODEX_HOME/AGENTS.override.md")
+    );
+    let report = l.engine.doctor(&nested).unwrap();
+    let warnings = report["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "ANTIGRAVITY_SKILL_SHADOWED" && w["skill"] == "demo")
+    );
+    assert!(warnings.iter().any(|w| w["code"] == "CLAUDE_MD_LONG"));
+    assert!(report["mcp"].is_array() && report["caches"].is_array());
+    assert_eq!(report["instructions"]["bytes"], budget.bytes);
+    assert!(!l.engine.data.exists());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn uat_redact_rejects_symlinks_in_the_file_or_parent() {
+    #[cfg(unix)]
+    use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+    #[cfg(windows)]
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let l = Lab::new();
+    fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
+    l.engine.uat_init(&l.repo, Some("shadow")).unwrap();
+    let active = l.repo.join("uat-report/active/shadow");
+    let external = l.repo.join("outside");
+    fs::create_dir(&external).unwrap();
+    let real = external.join("real.md");
+    fs::write(&real, "unchanged").unwrap();
+    symlink_file(&real, active.join("link.md")).unwrap();
+    symlink_dir(&external, active.join("linked")).unwrap();
+    for relative in ["link.md", "linked/real.md"] {
+        let file = Path::new("uat-report/active/shadow").join(relative);
+        assert_eq!(
+            l.engine.uat_redact(&l.repo, &file).unwrap_err().code,
+            Code::ErrUnsafePath
+        );
+    }
+    assert!(active.join("link.md").is_symlink() && active.join("linked").is_symlink());
+    assert_eq!(fs::read_to_string(real).unwrap(), "unchanged");
+}
+
+#[test]
 fn batch_preflight_scans_utf16_index_and_unstaged_changes_without_a_live_source() {
     let l = Lab::new();
     l.source();
     fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
     let mut wide = vec![0xff, 0xfe];
     wide.extend(
-        "password=\"canary phrase\""
+        "标题\r\n\r\npassword=\"canary phrase\""
             .encode_utf16()
             .flat_map(u16::to_le_bytes),
     );
@@ -1069,6 +1425,15 @@ fn batch_preflight_scans_utf16_index_and_unstaged_changes_without_a_live_source(
     let err = l.engine.preflight(&l.repo).unwrap_err();
     assert_eq!(err.code, Code::ErrPreflight);
     assert_eq!(err.params["scanned"], 4);
+    assert!(
+        err.params["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["path"] == "wide.txt"
+                && issue["line"] == 3
+                && issue["rule"] == "PLAINTEXT_CREDENTIAL")
+    );
     for code in ["PLAINTEXT_CREDENTIAL", "ABSOLUTE_PATH", "PRIVATE_SOURCE"] {
         assert!(err.params.to_string().contains(code));
     }

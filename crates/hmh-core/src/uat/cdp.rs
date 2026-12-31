@@ -40,6 +40,38 @@ fn parse(s: &str) -> Result<Url> {
 fn local(u: &Url) -> bool {
     matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
 }
+// URL parsing normalizes numeric aliases such as 127.1. Check the original
+// authority too, both for user input and the browser's discovery response.
+fn cdp_url(raw: &str) -> Result<Url> {
+    let u = parse(raw)?;
+    let port = u.port().filter(|&n| n != 0).ok_or(Code::ErrOrigin)?;
+    let (_, rest) = raw.split_once("://").ok_or(Code::ErrOrigin)?;
+    let authority = rest.split('/').next().ok_or(Code::ErrOrigin)?;
+    let host = u.host_str().ok_or(Code::ErrOrigin)?;
+    if !local(&u)
+        || !authority.eq_ignore_ascii_case(&format!("{host}:{port}"))
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || raw.chars().any(char::is_control)
+        || !match u.scheme() {
+            "http" => u.path() == "/",
+            "ws" => u
+                .path()
+                .strip_prefix("/devtools/browser/")
+                .is_some_and(|id| !id.is_empty()),
+            _ => false,
+        }
+    {
+        return Err(Code::ErrOrigin.into());
+    }
+    Ok(u)
+}
+
+/// Check a local browser endpoint without opening a connection.
+pub fn validate_cdp_endpoint(raw: &str) -> Result<()> {
+    cdp_url(raw).map(|_| ())
+}
+
 pub(super) fn origin(s: &str) -> Result<String> {
     let u = parse(s)?;
     if !(u.scheme() == "https" || (u.scheme() == "http" && local(&u))) {
@@ -83,13 +115,17 @@ struct Permission {
 
 impl Connection {
     fn connect(cdp: &str) -> Result<Self> {
-        let u = parse(cdp)?;
-        if !local(&u) || u.query().is_some() || u.fragment().is_some() || u.port().is_none() {
-            return Err(Code::ErrOrigin.into());
-        }
+        let u = cdp_url(cdp)?;
         let ws = match u.scheme() {
-            "ws" => u.clone(),
-            "http" if u.path() == "/" => {
+            "ws" => u,
+            "http" => {
+                // Avoid resolving localhost through the system or a proxy.
+                let host = if u.host_str() == Some("[::1]") {
+                    "[::1]"
+                } else {
+                    "127.0.0.1"
+                };
+                let port = u.port().ok_or(Code::ErrOrigin)?;
                 let client: ureq::Agent = ureq::Agent::config_builder()
                     .max_redirects(0)
                     .proxy(None)
@@ -97,23 +133,19 @@ impl Connection {
                     .build()
                     .into();
                 let mut r = client
-                    .get(format!("{}json/version", u))
+                    .get(format!("http://{host}:{port}/json/version"))
                     .call()
                     .map_err(|_| Code::ErrCdp)?;
                 let info: Value =
                     serde_json::from_reader(r.body_mut().as_reader()).map_err(|_| Code::ErrCdp)?;
-                parse(&property(&info, "webSocketDebuggerUrl")?)?
+                let ws = cdp_url(&property(&info, "webSocketDebuggerUrl")?)?;
+                if ws.scheme() != "ws" || ws.port() != Some(port) {
+                    return Err(Code::ErrOrigin.into());
+                }
+                ws
             }
             _ => return Err(Code::ErrOrigin.into()),
         };
-        if !local(&ws)
-            || ws.port() != u.port()
-            || ws.scheme() != "ws"
-            || ws.query().is_some()
-            || !ws.path().starts_with("/devtools/browser/")
-        {
-            return Err(Code::ErrOrigin.into());
-        }
         let ip = if ws.host_str() == Some("[::1]") {
             std::net::Ipv6Addr::LOCALHOST.into()
         } else {
@@ -593,6 +625,55 @@ const FILL: &str = r#"async (origin, [action, key, value, submit, mask]) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cdp_hosts_are_limited_to_loopback() {
+        for host in ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"] {
+            validate_cdp_endpoint(&format!("http://{host}:9222")).unwrap();
+            validate_cdp_endpoint(&format!("ws://{host}:9222/devtools/browser/test")).unwrap();
+        }
+        for host in [
+            "192.168.1.10",
+            "10.0.0.2",
+            "8.8.8.8",
+            "[2001:db8::1]",
+            "[::ffff:127.0.0.1]",
+            "localhost.example.invalid",
+            "localhost.",
+            "localhost@127.0.0.1",
+            "127.0.0.2",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "%6cocalhost",
+        ] {
+            for raw in [
+                format!("http://{host}:9222"),
+                format!("ws://{host}:9222/devtools/browser/test"),
+            ] {
+                assert_eq!(
+                    validate_cdp_endpoint(&raw).unwrap_err().code,
+                    Code::ErrOrigin,
+                    "{raw}"
+                );
+            }
+        }
+        for raw in [
+            "http://localhost",
+            "http://127.0.0.1:0",
+            "https://localhost:9222",
+            "http://localhost:9222/json",
+            "ws://localhost:9222/devtools/page/1",
+            "ws://localhost:9222/devtools/browser/1#fragment",
+            "http://localhost:9222/?query",
+        ] {
+            assert_eq!(
+                validate_cdp_endpoint(raw).unwrap_err().code,
+                Code::ErrOrigin,
+                "{raw}"
+            );
+        }
+    }
 
     #[test]
     fn headers_require_a_single_safe_name_and_value() {

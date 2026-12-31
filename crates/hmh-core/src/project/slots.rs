@@ -64,6 +64,7 @@ pub fn probe(root: &Path) -> Result<Slots> {
 pub enum Level {
     Ok,
     Warn,
+    #[serde(alias = "OVER")]
     Limit,
     Disabled,
 }

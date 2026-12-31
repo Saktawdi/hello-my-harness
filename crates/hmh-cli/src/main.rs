@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use clap::{Parser, Subcommand, ValueEnum, error::ErrorKind};
-use hmh_core::{Code, Engine, Error, Result, flywheel, project, source, uat};
+use hmh_core::{Code, Engine, Result, flywheel, project, source, uat, update};
 use serde_json::{Value, json};
 use std::{
     io::{self, IsTerminal, Write},
@@ -34,6 +34,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 检查或更新当前 hmh，替换前强制核对同版 SHA256SUMS。
+    SelfUpdate(SelfUpdate),
     /// 管理本地直连目录和远程 Git 镜像。
     #[command(subcommand)]
     Source(Source),
@@ -46,10 +48,12 @@ enum Command {
     /// 管理仓库凭据与各工作树的验收记录。
     #[command(subcommand)]
     Uat(Uat),
-    /// 核算指令链，检查缓存盘和宿主 MCP 配置。
+    /// 核算指令链，检查缓存盘、宿主 MCP 配置和运行期规则遮蔽。
     Doctor,
     /// 扫描 Git 索引和已跟踪文件的工作树内容。
     Preflight,
+    /// 解释错误码、退出码和排查建议。
+    Explain { code: String },
     /// 预览自接入以来新增的脱敏经验。
     Flywheel {
         /// Export a local .md, .patch or .diff without modifying the source.
@@ -61,7 +65,23 @@ enum Command {
         /// A writable private checkout with matching origin, outside the mirror.
         #[arg(long)]
         checkout: Option<PathBuf>,
+        /// Restrict the batch to a candidate ID from the preview. Repeat for multiple IDs.
+        #[arg(long, value_name = "ID")]
+        selected: Option<Vec<String>>,
     },
+}
+
+#[derive(clap::Args)]
+struct SelfUpdate {
+    /// 只查询版本和下载信息，不写入磁盘。
+    #[arg(long)]
+    check: bool,
+    /// 指定发行版本，允许重装或降级。
+    #[arg(long, value_name = "vX.Y.Z")]
+    version: Option<String>,
+    /// 跳过交互确认。非交互终端执行更新时必需。
+    #[arg(long)]
+    yes: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -119,6 +139,9 @@ enum Global {
         /// 替换冲突项，替换前生成可回滚快照。
         #[arg(long)]
         replace_global: bool,
+        /// 只读预览每项操作，不写入文件、备份或软链。
+        #[arg(long)]
+        dry_run: bool,
     },
     Status {
         #[arg(long, default_value = "codex")]
@@ -163,6 +186,7 @@ enum Project {
         #[arg(long)]
         source: Option<String>,
     },
+    /// 查看接入状态、指令链字节数和预算等级。
     Status {
         path: Option<PathBuf>,
     },
@@ -410,7 +434,48 @@ fn approved(input: &str) -> bool {
     input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes")
 }
 
+fn self_update_command(args: SelfUpdate, exe: &Path, origin: Option<&str>) -> Result<Value> {
+    let release =
+        update::check_self_update(env!("CARGO_PKG_VERSION"), args.version.as_deref(), origin)?;
+    if args.check {
+        return Ok(serde_json::to_value(release)?);
+    }
+    if !release.update_available && args.version.is_none() {
+        return Ok(
+            json!({"status":"up_to_date", "current":release.current, "latest":release.latest}),
+        );
+    }
+    if !args.yes {
+        tty().map_err(|_| {
+            Code::ErrTtyRequired.with(json!({
+                "hint":"请加 --yes 或在交互终端执行 hmh self-update"
+            }))
+        })?;
+        let mut err = io::stderr().lock();
+        write!(
+            err,
+            "hmh {} -> {}  {:?}  [y/N] ",
+            release.current, release.latest, exe
+        )?;
+        err.flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !approved(&answer) {
+            return Err(Code::ErrManualRequired.into());
+        }
+    }
+    update::apply_self_update(&release, exe)?;
+    Ok(json!({"status":"updated", "current":release.current, "latest":release.latest}))
+}
+
 fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
+    // Reject invalid endpoints before a prompt or a credential edit.
+    match &op {
+        Uat::Edit { cdp: Some(cdp), .. } | Uat::WaitLogin { cdp, .. } | Uat::Inject { cdp, .. } => {
+            uat::validate_cdp_endpoint(cdp)?;
+        }
+        _ => (),
+    }
     match op {
         Uat::Init { journey } => e.uat_init(cwd, journey.as_deref()),
         Uat::Request { key, desc, kind } => {
@@ -553,18 +618,207 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
     }
 }
 
-fn execute(cli: Cli) -> Result<Value> {
+fn explanation(code: Code) -> (&'static str, &'static [&'static str]) {
+    use Code::*;
+    match code {
+        ErrIo => (
+            "本地文件或系统 I/O 操作失败。",
+            &["检查目标路径、权限和磁盘空间。"],
+        ),
+        ErrConfig => (
+            "配置或结构化数据无效。",
+            &["检查配置文件格式。", "核对配置字段类型和来源。"],
+        ),
+        ErrArguments => ("命令参数不符合当前命令契约。", &["运行对应命令的 --help。"]),
+        ErrGit => (
+            "Git 操作失败。",
+            &[
+                "确认当前目录是可访问的 Git 工作树。",
+                "检查 Git 是否可执行。",
+            ],
+        ),
+        ErrNetwork => (
+            "网络请求失败。",
+            &["检查网络、代理和远端地址。", "稍后重试。"],
+        ),
+        ErrPublicPat => (
+            "公开源禁止使用 PAT。",
+            &["移除 --auth pat。", "私有源再配置合适的认证方式。"],
+        ),
+        ErrTimeout => (
+            "操作超时。",
+            &["检查本地服务是否响应。", "缩小操作范围后重试。"],
+        ),
+        ErrKeyring => (
+            "系统密钥环不可用或缺少条目。",
+            &["检查系统密钥环服务。", "在交互终端重新录入凭据。"],
+        ),
+        ErrNotRepository => (
+            "目标目录不是受支持的仓库。",
+            &["切换到 Git 工作树或指定正确路径。"],
+        ),
+        ErrSourceInvalid => ("母库源内容或元数据无效。", &["检查源目录结构和版本标记。"]),
+        ErrSourceMissing => (
+            "请求的母库源不存在。",
+            &["运行 hmh source list。", "检查源 ID 拼写。"],
+        ),
+        ErrSourceRef => (
+            "母库源的固定引用不匹配。",
+            &["同步到指定提交或标签。", "检查源的 --ref 设置。"],
+        ),
+        ErrHostUnknown => (
+            "宿主 ID 未知。",
+            &["使用 codex、claude、antigravity 或已注册的自定义 ID。"],
+        ),
+        ErrBackupMissing => (
+            "请求的回滚备份不存在。",
+            &[
+                "用 hmh global status --host <HOST> 核对 backup。",
+                "确认备份文件名。",
+            ],
+        ),
+        ErrProjectMissing => (
+            "项目尚未登记或找不到。",
+            &["运行 hmh project list。", "核对 --cwd 指定的项目目录。"],
+        ),
+        ErrMcpInvalid => (
+            "宿主 MCP 配置格式无效。",
+            &[
+                "检查 JSON 或 TOML 语法。",
+                "确认 mcpServers 或 mcp_servers 是对象。",
+            ],
+        ),
+        ErrManualRequired => (
+            "需要人工确认或手工处理。",
+            &["阅读回执中的 reason 和 hint。", "在交互终端重试。"],
+        ),
+        SecretMissing => (
+            "验收凭据缺失。",
+            &[
+                "运行 hmh uat status 查看缺项。",
+                "在本地终端运行 hmh uat edit。",
+            ],
+        ),
+        ErrTtyRequired => (
+            "当前操作需要交互终端。",
+            &["在 TTY 中运行。", "非交互自更新请核对目标后加 --yes。"],
+        ),
+        ErrConflict => (
+            "目标内容与预期状态冲突。",
+            &[
+                "先用 hmh global status 或 hmh project diff 核对差异。",
+                "保留原文件，确认差异后再操作。",
+            ],
+        ),
+        ErrAmbiguousSlot => (
+            "项目文档槽位存在歧义。",
+            &["检查同一槽位的多份文档。", "按提示保留唯一来源。"],
+        ),
+        ErrDriftConflict => (
+            "文件在检查后被其他程序修改。",
+            &["重新查看当前文件。", "确认变化后再次执行。"],
+        ),
+        ErrSourceInUse => ("源仍被项目或配置引用。", &["先移除引用或切换活动源。"]),
+        ErrUnsafePath => (
+            "路径安全检查拦截了操作。",
+            &["检查软链、重解析点和路径边界。", "只使用受信目录。"],
+        ),
+        ErrChecksum => (
+            "发行文件未通过 SHA-256 校验。",
+            &[
+                "核对同版 SHA256SUMS 中唯一匹配的原始文件名。",
+                "从官方发行页重新下载，校验通过前不要运行。",
+            ],
+        ),
+        ErrUatNotGitignored => (
+            "UAT 报告目录未被 Git 忽略。",
+            &["在仓库 .gitignore 中加入 /uat-report/。"],
+        ),
+        ErrUatTracked => (
+            "UAT 报告目录已被 Git 跟踪。",
+            &["用 git ls-files -- uat-report 检查已跟踪文件。"],
+        ),
+        ErrVaultIntegrity => (
+            "本地 UAT 凭据库完整性校验失败。",
+            &["停止分享相关文件。", "检查密钥环和仓库隔离状态。"],
+        ),
+        ErrSecretInput => (
+            "输入包含不允许的凭据或敏感内容。",
+            &["移除明文凭据。", "只在本地 TTY 的隐藏输入中录入密钥。"],
+        ),
+        ErrPreflight => (
+            "预检发现敏感内容或其他安全问题。",
+            &[
+                "查看 params.issues 中的脱敏摘要。",
+                "清理后重新运行 preflight。",
+            ],
+        ),
+        ErrRedaction => (
+            "脱敏失败或仍检测到敏感内容。",
+            &["不要分享或归档该文件。", "在受信端重新脱敏并复核。"],
+        ),
+        ErrOrigin => (
+            "来源或浏览器端点不在允许的安全边界内。",
+            &[
+                "使用 HTTPS 来源。",
+                "CDP 仅允许 127.0.0.1、[::1] 或 localhost。",
+            ],
+        ),
+        ErrCdp => (
+            "浏览器 CDP 通信失败。",
+            &["确认隔离浏览器已监听端点。", "检查端口和授权旅程是否一致。"],
+        ),
+        ErrReadOnly => (
+            "当前操作需要可写的私有工作树。",
+            &["换用可写 checkout。", "只读模式下使用预览或导出。"],
+        ),
+        ErrBudget => (
+            "指令预算或资源上限被触发。",
+            &["缩短指令链。", "检查 doctor 输出中的预算明细。"],
+        ),
+        ErrSecretFormat => ("凭据字段格式不符合安全约束。", &["检查键名、类型和长度。"]),
+        ErrActiveJourney => (
+            "仍有活动的 UAT 旅程阻止当前操作。",
+            &["检查 params.journeys，完成并归档当前旅程。"],
+        ),
+        ErrUnsupported => ("当前平台或架构不受支持。", &["使用受支持的平台发行文件。"]),
+    }
+}
+
+fn explain_command(input: &str) -> Result<Value> {
+    let code: Code = serde_json::from_value(json!(input.trim().to_ascii_uppercase()))
+        .map_err(|_| Code::ErrArguments)?;
+    let (meaning, suggestions) = explanation(code);
+    Ok(json!({
+        "code": code,
+        "meaning": meaning,
+        "exit_code": status(code),
+        "suggestions": suggestions
+    }))
+}
+
+fn execute(cli: Cli, update_origin: Option<&str>) -> Result<Value> {
     let home = std::env::home_dir().ok_or(Code::ErrConfig)?;
     let e = Engine::new(home);
     let cwd = std::path::absolute(cli.cwd)?;
     match cli.command {
+        Command::SelfUpdate(args) => {
+            self_update_command(args, &std::env::current_exe()?, update_origin)
+        }
         Command::Source(op) => source_command(&e, &cwd, op),
         Command::Global(op) => match op {
             Global::Sync {
                 host,
                 copy_global,
                 replace_global,
-            } => e.global_sync(&host, copy_global, replace_global),
+                dry_run,
+            } => {
+                if dry_run {
+                    e.global_sync_dry_run(&host, copy_global, replace_global)
+                } else {
+                    e.global_sync(&host, copy_global, replace_global)
+                }
+            }
             Global::Status { host, copy_global } => e.global_status(&host, copy_global),
             Global::Rollback { host, backup } => e.global_rollback(&host, backup.as_deref()),
         },
@@ -572,34 +826,44 @@ fn execute(cli: Cli) -> Result<Value> {
         Command::Uat(op) => uat_command(&e, &cwd, op),
         Command::Doctor => e.doctor(&cwd),
         Command::Preflight => e.preflight(&cwd),
+        Command::Explain { code } => explain_command(&code),
         Command::Flywheel {
             export,
             apply,
             checkout,
+            selected,
         } => e.flywheel(flywheel::Options {
             export: export.map(|p| cwd.join(p)),
             apply,
             checkout: checkout.map(|p| cwd.join(p)),
+            selected,
         }),
     }
 }
 
-fn status(e: &Error) -> u8 {
+fn status(code: Code) -> u8 {
     use Code::*;
-    match e.code {
+    match code {
         SecretMissing | ErrManualRequired | ErrTtyRequired | ErrKeyring => 2,
         ErrConflict | ErrAmbiguousSlot | ErrDriftConflict | ErrSourceInUse | ErrActiveJourney => 3,
         ErrUatNotGitignored | ErrUatTracked | ErrUnsafePath | ErrSecretInput
         | ErrVaultIntegrity | ErrReadOnly | ErrPreflight | ErrOrigin | ErrRedaction
-        | ErrSecretFormat | ErrBudget => 4,
+        | ErrSecretFormat | ErrBudget | ErrChecksum => 4,
         _ => 1,
     }
 }
 
 fn event(command: &Command) -> (&'static str, bool) {
     match command {
+        Command::SelfUpdate(args) => ("self-update", !args.check),
         Command::Source(v) => ("source", !matches!(v, Source::List | Source::Test { .. })),
-        Command::Global(v) => ("global", !matches!(v, Global::Status { .. })),
+        Command::Global(v) => (
+            "global",
+            matches!(
+                v,
+                Global::Sync { dry_run: false, .. } | Global::Rollback { .. }
+            ),
+        ),
         Command::Project(v) => (
             "project",
             matches!(
@@ -612,6 +876,7 @@ fn event(command: &Command) -> (&'static str, bool) {
         Command::Uat(v) => ("uat", !matches!(v, Uat::Status)),
         Command::Doctor => ("doctor", false),
         Command::Preflight => ("preflight", false),
+        Command::Explain { .. } => ("explain", false),
         Command::Flywheel { apply, export, .. } => {
             ("flywheel", apply.is_some() || export.is_some())
         }
@@ -631,7 +896,7 @@ fn emit(mut result: Result<Value>, compact: bool) -> ExitCode {
             if let Some(keys) = e.params.get("keys") {
                 data["keys"] = keys.clone();
             }
-            (data, status(e))
+            (data, status(e.code))
         }
     };
     let mut output = io::stdout().lock();
@@ -646,7 +911,18 @@ fn emit(mut result: Result<Value>, compact: bool) -> ExitCode {
     ExitCode::from(exit)
 }
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
+    run(None)
+}
+
+pub(crate) fn run(update_origin: Option<&str>) -> ExitCode {
+    #[cfg(windows)]
+    if !std::env::args_os()
+        .any(|v| v == "--check" || v == "--dry-run" || v == "doctor" || v == "explain")
+        && let Ok(exe) = std::env::current_exe()
+    {
+        update::cleanup_old_binary(&exe);
+    }
     let compact = std::env::args_os().any(|v| v == "--json");
     #[cfg(not(debug_assertions))]
     std::panic::set_hook(Box::new(|_| {}));
@@ -664,8 +940,8 @@ fn main() -> ExitCode {
     let diagnostics = cli.diagnostics;
     let (op, mutation) = event(&cli.command);
     let start = Instant::now();
-    let result =
-        std::panic::catch_unwind(|| execute(cli)).unwrap_or_else(|_| Err(Code::ErrIo.into()));
+    let result = std::panic::catch_unwind(|| execute(cli, update_origin))
+        .unwrap_or_else(|_| Err(Code::ErrIo.into()));
     if diagnostics {
         let duration = start.elapsed().as_millis();
         let now = chrono::Utc::now();
@@ -676,7 +952,10 @@ fn main() -> ExitCode {
                 "trace_id":trace,"request_id":trace});
             let _ = writeln!(io::stderr().lock(), "{line}");
         };
-        if result.is_ok() && mutation {
+        if mutation
+            && let Ok(data) = &result
+            && data["status"] != "up_to_date"
+        {
             record("business", "info", "change.completed");
         }
         if result.is_err() {
@@ -690,6 +969,21 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn every_error_code_has_a_complete_explanation_and_its_real_exit_code() {
+        for &code in super::Code::ALL {
+            let name = super::json!(code);
+            let response =
+                super::explain_command(&name.as_str().unwrap().to_ascii_lowercase()).unwrap();
+            assert_eq!(response["code"], name);
+            assert_eq!(response["exit_code"], super::status(code));
+            assert!(!response["meaning"].as_str().unwrap().is_empty());
+            let tips = response["suggestions"].as_array().unwrap();
+            assert!((1..=2).contains(&tips.len()));
+            assert!(tips.iter().all(|v| !v.as_str().unwrap().is_empty()));
+        }
+    }
+
     #[test]
     fn consent_requires_an_explicit_affirmative() {
         for answer in ["y", "Y\r\n", " YES ", "yEs"] {

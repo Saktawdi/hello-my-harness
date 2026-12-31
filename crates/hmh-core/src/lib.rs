@@ -8,6 +8,7 @@ pub mod project;
 pub mod registry;
 pub mod source;
 pub mod uat;
+pub mod update;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -31,9 +32,19 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum Code {
+macro_rules! define_codes {
+    ($($code:ident),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+        pub enum Code { $($code),+ }
+
+        impl Code {
+            pub const ALL: &'static [Self] = &[$(Self::$code),+];
+        }
+    };
+}
+
+define_codes! {
     ErrIo,
     ErrConfig,
     ErrArguments,
@@ -58,6 +69,7 @@ pub enum Code {
     ErrDriftConflict,
     ErrSourceInUse,
     ErrUnsafePath,
+    ErrChecksum,
     ErrUatNotGitignored,
     ErrUatTracked,
     ErrVaultIntegrity,

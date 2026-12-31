@@ -207,6 +207,13 @@ struct Update {
     new: Snapshot,
 }
 
+#[derive(PartialEq, Eq)]
+enum ProjectionMode {
+    Status,
+    Preview,
+    Apply,
+}
+
 fn claude_frontmatter(body: &str) -> String {
     let (rest, eol) = if let Some(rest) = body.strip_prefix("---\n") {
         (rest, "\n")
@@ -517,13 +524,21 @@ impl Engine {
         Ok(saved)
     }
 
-    fn project_host(&self, id: &str, copy: bool, replace: bool, apply: bool) -> Result<Value> {
+    fn project_host(
+        &self,
+        id: &str,
+        copy: bool,
+        replace: bool,
+        mode: ProjectionMode,
+    ) -> Result<Value> {
+        let apply = mode == ProjectionMode::Apply;
         let _lock = apply.then(|| self.lock()).transpose()?;
         let host = self.get_host(id)?;
         let source = self.config()?.source(None)?.root(self)?;
         let mut updates = Vec::new();
         let mut conflicts = Vec::new();
         let mut status = BTreeMap::new();
+        let mut plan = Vec::new();
         for item in std::iter::once("rule").chain(SKILLS) {
             let dest = host.file(item)?;
             if dest.starts_with(&source) || source.starts_with(&dest) {
@@ -532,26 +547,47 @@ impl Engine {
             if item == "rule" {
                 guard(dest.parent().ok_or(Code::ErrUnsafePath)?)?;
                 if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+                    // A directory in the rule slot cannot be taken over even with --replace-global.
+                    if mode == ProjectionMode::Preview {
+                        plan.push(json!({"item":item,"action":"conflict"}));
+                        continue;
+                    }
                     return Err(Code::ErrConflict.with(json!({"items":[item]})));
                 }
             }
             let old = Snapshot::read(&dest, item != "rule")?;
             let new = projection(&source, id, item, copy)?;
-            if old == new {
-                status.insert(item, "CURRENT");
-                continue;
-            }
-            if old != Snapshot::Missing {
-                conflicts.push(item);
-                status.insert(item, "CONFLICT");
+            let (state, action) = if old == new {
+                ("CURRENT", "keep")
+            } else if old == Snapshot::Missing {
+                ("MISSING", "create")
             } else {
-                status.insert(item, "MISSING");
+                conflicts.push(item);
+                (
+                    "CONFLICT",
+                    if replace {
+                        "backup_and_replace"
+                    } else {
+                        "conflict"
+                    },
+                )
+            };
+            if mode == ProjectionMode::Preview {
+                plan.push(json!({"item":item,"action":action}));
+            } else {
+                status.insert(item, state);
             }
-            updates.push(Update {
-                item: item.into(),
-                old,
-                new,
-            });
+            if apply && old != new {
+                updates.push(Update {
+                    item: item.into(),
+                    old,
+                    new,
+                });
+            }
+        }
+        if mode == ProjectionMode::Preview {
+            let blocked = plan.iter().any(|entry| entry["action"] == "conflict");
+            return Ok(json!({"host":id,"dry_run":true,"plan":plan,"blocked":blocked}));
         }
         if apply && !conflicts.is_empty() && !replace {
             return Err(Code::ErrConflict.with(json!({"items":conflicts})));
@@ -570,10 +606,14 @@ impl Engine {
     }
 
     pub fn global_sync(&self, id: &str, copy: bool, replace: bool) -> Result<Value> {
-        self.project_host(id, copy, replace, true)
+        self.project_host(id, copy, replace, ProjectionMode::Apply)
     }
     pub fn global_status(&self, id: &str, copy: bool) -> Result<Value> {
-        self.project_host(id, copy, false, false)
+        self.project_host(id, copy, false, ProjectionMode::Status)
+    }
+    /// Preview all items, including conflicts that would stop the whole batch.
+    pub fn global_sync_dry_run(&self, id: &str, copy: bool, replace: bool) -> Result<Value> {
+        self.project_host(id, copy, replace, ProjectionMode::Preview)
     }
 
     /// Newest first. Only basenames are exposed, never backup contents.

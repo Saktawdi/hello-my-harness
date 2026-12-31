@@ -1,14 +1,13 @@
 mod preflight;
 use crate::{
     Code, Engine, Result,
-    project::instruction_budget,
-    registry::{canonical, guard},
-    source::git,
+    registry::{canonical, guard, is_link},
 };
 pub(crate) use preflight::{all_private_terms, scrub, sensitive};
 use serde_json::{Value, json};
 use std::{
     env, fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -60,6 +59,19 @@ fn system_volume(path: &Path) -> Option<bool> {
         };
         Some(fs::metadata(root).ok()?.dev() == actual.metadata().ok()?.dev())
     }
+}
+
+fn exceeds_200_lines(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    // Stop at the first byte of line 201, without retaining any instructions.
+    (0..200).all(|_| matches!(reader.skip_until(b'\n'), Ok(1..)))
+        && reader.fill_buf().is_ok_and(|buf| !buf.is_empty())
 }
 
 impl Engine {
@@ -141,10 +153,81 @@ impl Engine {
         (limit, fallbacks)
     }
 
+    pub(crate) fn runtime_warnings(&self, project: &Path, codex_home: &Path) -> Vec<Value> {
+        let mut warnings = Vec::new();
+        let default = self.home.join(".codex");
+        let custom = codex_home != default
+            && !matches!((canonical(codex_home), canonical(&default)), (Ok(a), Ok(b)) if a == b);
+        if custom {
+            warnings.push(json!({
+                "host":"codex", "level":"warning", "code":"CODEX_HOME_NON_DEFAULT",
+                "message":"CODEX_HOME 指向非默认目录，请核对 ~/.codex 中同步的规则是否生效。"
+            }));
+        }
+        let mut override_warning = |scope: &str, path: &str| {
+            warnings.push(json!({
+                "host":"codex", "level":"warning", "code":"CODEX_AGENTS_OVERRIDE",
+                "scope":scope, "path":path,
+                "message":"Codex 会优先使用 AGENTS.override.md，忽略同目录的 AGENTS.md。"
+            }));
+        };
+        let override_exists =
+            |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_file() || is_link(&m));
+        if override_exists(&codex_home.join("AGENTS.override.md")) {
+            override_warning(
+                "global",
+                if custom {
+                    "$CODEX_HOME/AGENTS.override.md"
+                } else {
+                    "~/.codex/AGENTS.override.md"
+                },
+            );
+        }
+        // Check each project-level directory without following links. Empty override
+        // files still take precedence and must be visible in the warning list.
+        let root = crate::source::git::root(project).unwrap_or_else(|_| project.to_owned());
+        for dir in project.ancestors().take_while(|dir| dir.starts_with(&root)) {
+            let path = dir.join("AGENTS.override.md");
+            if override_exists(&path) {
+                let display = path.strip_prefix(&root).map_or_else(
+                    |_| path.to_string_lossy().into_owned(),
+                    |rel| rel.to_string_lossy().replace('\\', "/"),
+                );
+                override_warning("project", &display);
+            }
+        }
+
+        let shared = self.home.join(".gemini/config/skills");
+        if let Ok(entries) = fs::read_dir(self.home.join(".gemini/skills")) {
+            let mut names: Vec<_> = entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    (entry.path().join("SKILL.md").is_file()
+                        && shared.join(&name).join("SKILL.md").is_file())
+                    .then_some(name)
+                })
+                .collect();
+            names.sort_unstable();
+            for name in names {
+                warnings.push(json!({
+                    "host":"antigravity", "level":"warning", "code":"ANTIGRAVITY_SKILL_SHADOWED",
+                    "skill":name,
+                    "message":"Antigravity CLI 优先使用 ~/.gemini/skills/，可能遮蔽 ~/.gemini/config/skills/ 中的同名技能。"
+                }));
+            }
+        }
+        if exceeds_200_lines(&self.home.join(".claude/CLAUDE.md")) {
+            warnings.push(json!({
+                "host":"claude", "level":"warning", "code":"CLAUDE_MD_LONG", "path":"~/.claude/CLAUDE.md",
+                "message":"CLAUDE.md 超过 200 行，可考虑把低频细节移到按需查阅的文档。"
+            }));
+        }
+        warnings
+    }
+
     pub fn doctor(&self, cwd: &Path) -> Result<Value> {
         let cwd = canonical(cwd)?;
-        let root = git::root(&cwd).unwrap_or_else(|_| cwd.clone());
-        let (limit, fallbacks) = self.instruction_settings();
         let mut mcp = Vec::new();
         for (id, h) in self.hosts()? {
             let Some(path) = h.mcp else { continue };
@@ -164,8 +247,11 @@ impl Engine {
             };
             mcp.push(json!({"host":id,"status":status}));
         }
-        let budget = instruction_budget(&root, &cwd, limit, &fallbacks)?;
-        let report = json!({"instructions":budget,"mcp":mcp,"caches":self.caches()});
+        let budget = self.current_instruction_budget(&cwd)?;
+        let warnings =
+            self.runtime_warnings(&cwd, &variable("CODEX_HOME", self.home.join(".codex")));
+        let report =
+            json!({"instructions":budget,"mcp":mcp,"caches":self.caches(),"warnings":warnings});
         if budget.level == crate::project::Level::Limit {
             return Err(Code::ErrBudget.with(report));
         }

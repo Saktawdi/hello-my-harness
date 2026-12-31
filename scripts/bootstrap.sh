@@ -129,9 +129,9 @@ untracked() {
 # Ignore user-wide rules. A glob like /uat-report/* can still expose children.
 ignored() {
   local match
-  git -c core.excludesFile=/dev/null check-ignore -q -- "$1" || return 1
+  git -c core.excludesFile= check-ignore -q -- "$1" || return 1
   [[ $1 == */ ]] || return 0
-  match=$(git -c core.excludesFile=/dev/null check-ignore -v -- "$1") || return 1
+  match=$(git -c core.excludesFile= check-ignore -v -- "$1") || return 1
   match=${match%%$'\t'*}
   match=${match##*:}
   match=${match#/}

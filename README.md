@@ -28,6 +28,27 @@
 
 从 [最新发行版](https://github.com/Saktawdi/hello-my-harness/releases/latest) 下载对应平台的单文件和同版 `SHA256SUMS`。按[校验与安装命令](./INSTALL.md#获取-cli)核对原始文件名和 SHA-256，再改名放到隔离目录。安装 CLI 不绑定母库、不改宿主规则。只做浏览器验收也可以到此为止。
 
+首次安装也可以直接复制下面对应平台的一键命令。它只接受 HTTPS，下载同一 `v0.1.3` 发行版的原始资产和 `SHA256SUMS`，要求摘要中恰好有一条完整匹配，再写入受信目录。目标文件已存在或是链接时命令会停止。
+
+```bash
+set -euo pipefail
+version=v0.1.3; base="https://github.com/Saktawdi/hello-my-harness/releases/download/$version"
+case "$(uname -s)-$(uname -m)" in Linux-x86_64) asset=hmh-x86_64-unknown-linux-gnu; hash_cmd=sha256sum;; Darwin-arm64) asset=hmh-aarch64-apple-darwin; hash_cmd=shasum;; *) echo 'unsupported platform' >&2; exit 1;; esac
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/$asset" -o "$tmp/$asset"
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 "$base/SHA256SUMS" -o "$tmp/SHA256SUMS"
+expected=$(awk -v f="$asset" '$2==f && NF==2 {print $1}' "$tmp/SHA256SUMS"); test "$(printf '%s\n' "$expected" | wc -l)" -eq 1
+if [ "$hash_cmd" = sha256sum ]; then actual=$(sha256sum "$tmp/$asset" | awk '{print $1}'); else actual=$(shasum -a 256 "$tmp/$asset" | awk '{print $1}'); fi; test "${actual,,}" = "${expected,,}"
+bin="$HOME/.hello-my-harness/bin"; mkdir -p "$bin"; test ! -e "$bin/hmh" && test ! -L "$bin/hmh"; install -m 0755 "$tmp/$asset" "$bin/hmh"; "$bin/hmh" --version
+```
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$version = 'v0.1.3'; $base = "https://github.com/Saktawdi/hello-my-harness/releases/download/$version"; $asset = 'hmh-x86_64-pc-windows-msvc.exe'; if (-not $base.StartsWith('https://')) { throw 'HTTPS required' }
+$tmp = Join-Path ([IO.Path]::GetTempPath()) ("hmh-" + [guid]::NewGuid()); New-Item -ItemType Directory -Path $tmp | Out-Null
+try { Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $tmp $asset); Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $tmp 'SHA256SUMS'); $rows = @(Get-Content (Join-Path $tmp 'SHA256SUMS') | ForEach-Object { if ($_ -match '^(?<hash>[0-9a-fA-F]{64})[ \t]+[* ]?(?<name>[^ \t]+)\s*$' -and $Matches.name -ceq $asset) { $Matches.hash } }); if ($rows.Count -ne 1 -or ((Get-FileHash (Join-Path $tmp $asset) -Algorithm SHA256).Hash -ine $rows[0])) { throw 'SHA-256 mismatch' }; $bin = Join-Path $HOME '.hello-my-harness\bin'; New-Item -ItemType Directory -Path $bin -Force | Out-Null; $dest = Join-Path $bin 'hmh.exe'; if ($null -ne (Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue)) { throw "destination exists: $dest" }; Copy-Item -LiteralPath (Join-Path $tmp $asset) -Destination $dest; & $dest --version } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+```
+
 | 平台 | 下载文件 | 推荐安装路径 |
 | --- | --- | --- |
 | Windows x86_64 | `hmh-x86_64-pc-windows-msvc.exe` | `%USERPROFILE%\.hello-my-harness\bin\hmh.exe` |
@@ -52,6 +73,17 @@ Unix 用 Bash 或 zsh 执行下行。重新开终端后核对实际路径和 `hm
 rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line='export PATH="$HOME/.hello-my-harness/bin:$PATH"'; grep -qxF "$line" "$rc" 2>/dev/null || printf '\n%s\n' "$line" >> "$rc"
 ```
 
+### 升级已安装的 CLI
+
+从 `v0.1.3` 起，只有显式运行 `hmh self-update` 才会联网检查或更新 CLI。更早版本请先按[安装指南](./INSTALL.md#获取-cli)手动升级一次。
+
+| CLI 命令速查 | 用途 |
+| --- | --- |
+| `hmh self-update --check` | 只查版本，不写磁盘。加 `--json` 获取单行回执 |
+| `hmh self-update [--yes]` | 确认版本和当前程序路径后更新。非交互终端需加 `--yes` |
+
+两种命令都可加 `--version <vX.Y.Z>`。指定版本可重装或降级。替换前始终按原始文件名核对同版 `SHA256SUMS`。Windows 会将旧程序暂存为 `hmh.exe.old`，下次启动时自动尝试清理，`--check` 除外。详见[在线升级](./INSTALL.md#在线升级-cli)。
+
 ### 2. 可选同步全局规则与六个技能
 
 仅在明确需要改宿主时执行。远程源需要 Git。先检查已有源，已注册同一母库时跳过 `add`。以下示例用复制模式检查 Codex，其他宿主可替换 `--host` 值。
@@ -60,6 +92,12 @@ rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line=
 hmh source add upstream https://github.com/Saktawdi/hello-my-harness.git
 hmh source use upstream
 hmh global status --host codex --copy-global
+```
+
+先用只读计划确认将执行的 `create`、`keep`、`conflict` 或 `backup_and_replace`：
+
+```bash
+hmh global sync --host codex --dry-run
 ```
 
 仅在没有 `CONFLICT` 时运行同步。默认绝不覆盖。
@@ -101,7 +139,7 @@ global/           各宿主共用的全局规则
 skills/           六个按需调用的工作流
 templates/        项目规则与文档模板
 scripts/          离线安装和项目初始化脚本
-crates/hmh-core/  规范源、宿主同步、项目管理与验收逻辑
+crates/hmh-core/  规范源、宿主同步、项目管理、验收与 CLI 自更新
 crates/hmh-cli/   hmh 命令行入口
 INSTALL.md        安装、冲突处理、回退与自动化参考
 ```
@@ -110,11 +148,11 @@ INSTALL.md        安装、冲突处理、回退与自动化参考
 
 [安装指南](./INSTALL.md)涵盖脚本参数、项目初始化、冲突处理、回滚和自动化接口。另可查阅[变更工作流](./docs/change-workflow.md)与 [Codex 配置示例](./config/codex.config.toml.example)。
 
-在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。以下示例在 `v0.1.2` 标签发布后可用。
+在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。自更新接口位于 `hmh_core::update`。以下示例在 `v0.1.3` 标签发布后可用。
 
 ```toml
 [dependencies]
-hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.2" }
+hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.3" }
 ```
 
 ## 开源协议

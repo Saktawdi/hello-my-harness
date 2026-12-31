@@ -10,6 +10,11 @@ publish.workspace = true
 name = "hmh"
 path = "src/main.rs"
 
+# The test driver launches a disposable copy of itself with the real CLI entry point.
+[[test]]
+name = "self_update"
+harness = false
+
 [dependencies]
 hmh-core.workspace = true
 clap = { version = "4", features = ["derive"] }

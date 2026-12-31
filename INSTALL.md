@@ -75,6 +75,22 @@ rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line=
 
 重新打开终端，用 `Get-Command hmh -All` 或 `command -v hmh` 核对实际位置，再运行 `hmh --version` 和 `hmh --help`。**仅装 CLI 到此结束。**
 
+## 在线升级 CLI
+
+`v0.1.3` 起支持 `hmh self-update [--check] [--version <vX.Y.Z>] [--yes]`。更早的版本需按上面的手动步骤升级一次。CLI 不在后台检查或安装更新。先确认当前运行的是受信路径中的程序，更新只替换这一份。
+
+```bash
+hmh self-update --check --json
+hmh self-update
+hmh --version
+```
+
+`--check` 只读取 GitHub 发行信息，不下载文件、不清理旧文件。查询成功退出 `0`，根据 `update_available` 判断是否有新版。默认只升级，已是最新版或本机更高时返回 `up_to_date`。`--version <vX.Y.Z>` 可指定版本，允许重装或降级。
+
+安装前核对 `current -> latest` 与程序路径，输入 `y` 或 `yes` 确认，大小写均可。非交互终端需要更新时，缺少 `--yes` 会返回 `ERR_TTY_REQUIRED`（退出 `2`）。`--yes` 只跳过确认，仍强制按原始文件名匹配同版 `SHA256SUMS` 中唯一一行并校验 SHA-256。缺行、重复、格式错误或散列不符时退出 `4`，保留原程序。
+
+文件在程序同目录下载并校验。macOS 和 Linux 将新文件权限设为 `0755` 后原子替换。Windows 先暂存 `hmh.exe.new`，将原程序改名为 `hmh.exe.old`，再把新程序改回 `hmh.exe`。最后一步失败会尝试恢复原名。下次启动会自动尝试清理 `.old`，`--check` 除外。遇到冲突或恢复失败时先核对路径和残留文件，勿直接覆盖。
+
 ## 可选宿主同步
 
 仅在用户明确要改动宿主时执行。远程源需要 Git。已有同名源先用 `hmh source list` 确认来源和活动标识，按需跳过 `add`。下例使用 Windows 也适用的复制模式，其他宿主见[宿主投影](#宿主投影)。
@@ -86,6 +102,12 @@ hmh global status --host codex --copy-global
 ```
 
 检查 `items` 中的 `rule` 和六个技能。`CURRENT` 无需变更，`MISSING` 可补齐。**即使状态命令返回 0，出现 `CONFLICT` 也必须先停下**，列出目标路径、链接指向和差异，交用户选择。确认无冲突才执行下行。
+
+同步前可以先只读预览计划。它逐项标出 `create`、`keep`、`conflict` 或 `backup_and_replace`，不会写入文件或修改软链。
+
+```bash
+hmh global sync --host codex --dry-run
+```
 
 ```bash
 hmh global sync --host codex --copy-global
@@ -115,18 +137,25 @@ hmh global sync --host codex --copy-global --replace-global
 
 | 命令 | 用途与选项 |
 | --- | --- |
+| `self-update --check [--version <vX.Y.Z>]` | 只查版本和下载信息，不写磁盘。`--json` 返回单行回执 |
+| `self-update [--yes] [--version <vX.Y.Z>]` | 更新当前程序。指定版本可重装或降级，`--yes` 跳过交互确认，始终核对同版 `SHA256SUMS` |
 | `source add <ID> <URL>` | 注册本地路径或远程源。可选 `--auth <none/git/ssh/pat>`、`--ref <PIN>`、`--read-only`。仅本地源可二选一指定 `--public` 或 `--private` |
 | `source list`、`source use <ID>`、`source remove <ID>` | 列表、切换或移除指定源 |
 | `source test [ID]`、`source sync [ID]` | 探测或更新指定源，省略时使用活动源 |
 | `global status [--host <HOST>] [--copy-global]` | 查看目标状态，默认宿主为 `codex` |
-| `global sync [--host <HOST>] [--copy-global] [--replace-global]` | 默认使用软链，替换前必须经人工确认 |
+| `global sync [--host <HOST>] [--copy-global] [--replace-global] [--dry-run]` | 默认使用软链，替换前必须经人工确认。`--dry-run` 只输出同步计划 |
 | `global rollback [--host <HOST>] [--backup <BACKUP>]` | 按文件名或最近一次快照回退 |
+| `explain <CODE>` | 解释错误或状态代码、退出码和排查建议。代码名不区分大小写，支持 `--json` |
 | `project init [PATH]` | 可选 `--stage <prototype/mvp/production>`、`--source <SOURCE>`、`--version-ssot <VERSION_SSOT>`、`--with-openspec`、`--public`。`--existing`、`--local-only`、`--guest` 互斥。`--guest` 只探测，不能搭配后三项写入选项，`--local-only` 与 `--public` 互斥 |
-| `project status [PATH]`、`project diff [PATH]` | 查看接入状态和变更差异 |
+| `project status [PATH]`、`project diff [PATH]` | 查看接入状态或变更差异。`budget` 同时给出指令链总字节数、各文件明细和等级 |
 | `project upgrade [PATH]`、`project eject [PATH]`、`project list` | 升级、退出或列出登记项目 |
-| `doctor`、`preflight` | 分别检查指令预算、磁盘和 MCP 配置，以及 Git 索引和受跟踪工作区文件的敏感信息 |
-| `flywheel [--export <EXPORT>] [--apply <APPLY>] [--checkout <CHECKOUT>]` | 默认预览。导出与按已审指纹应用互斥，按需指定可写的私有副本 |
+| `doctor`、`preflight` | `doctor` 检查指令预算、磁盘和 MCP 配置。`preflight` 扫描 Git 索引和受跟踪工作区文件，命中时退出 `4` |
+| `flywheel [--selected <ID>] [--export <EXPORT>] [--apply <APPLY>] [--checkout <CHECKOUT>]` | 默认只读预览。`--selected` 可重复，省略时处理整批。导出和应用互斥，可指定可写的私有副本 |
 | `uat init`、`request`、`status`、`edit`、`inject`、`wait-login`、`redact`、`archive` | 必选参数和回执见[验收助手契约](#验收助手契约) |
+
+`hmh project status --json` 的 `budget.level` 为 `OK`、`WARN`、`OVER` 或 `DISABLED`。超限时仍返回状态，`doctor` 保留原有拦截。`hmh preflight --json` 在 `params.issues` 中给出仓库相对路径 `path`、从 1 开始的 `line`、规则 `rule` 和脱敏摘要 `summary`。敏感文件名会隐藏，仅涉及路径的提示定位到第 1 行。
+
+按条反哺时，先用 `hmh flywheel --json` 读取 `candidates` 中的脱敏 `text` 和 `id`。再用 `hmh flywheel --selected <ID> --json` 核对所选 `diff`。确认后沿用相同的 `--selected` 和 `--checkout` 参数，加 `--apply <APPLY>` 并传入本次 `preview` 指纹，或加 `--export <EXPORT>` 导出 `.md`、`.patch` 或 `.diff`。仅成功写出的条目会记为已处理。若 ID 或指纹过期，重新预览。
 
 ## 纯规范离线安装（备选，无 CLI）
 
@@ -222,7 +251,7 @@ bash scripts/bootstrap.sh --target "../legacy" --stage production --local-only
 
 先查 `PATH` 中的 `hmh`，再查[受信安装路径](#获取-cli)。始终核对实际位置，禁止使用项目内的同名程序。无 CLI 时免登录页面可按 [browser-uat](skills/browser-uat/SKILL.md) 做无凭据验收。依赖登录时先安装，无法隔离时标 `BLOCKED`。
 
-在 Git 项目根确认 `git ls-files -- uat-report` 无输出，`git -c core.excludesFile=/dev/null check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 `.git/info/exclude` 的直接目录规则。缺失时在自有仓经授权加入 `/uat-report/` 再检查。用户级忽略和只匹配子项的 `uat-report/*` 都不够。非 Git 目录以 `--cwd` 的规范路径为根并派生独立标识，移动后标识会变化。Git 元数据损坏时停止。日后纳入版本管理前先忽略整个报告目录。
+在 Git 项目根确认 `git ls-files -- uat-report` 无输出，`git -c core.excludesFile= check-ignore -v -- uat-report/` 命中根 `.gitignore` 或 worktree 对应 `.git/info/exclude` 的整目录规则。空配置值跨平台禁用用户级排除文件，避免误把个人规则当成项目保护。缺失时在自有仓经授权加入 `/uat-report/` 再检查。用户级忽略和只匹配子项的 `uat-report/*` 都不够。非 Git 目录以 `--cwd` 的规范路径为根并派生独立标识，移动后标识会变化。Git 元数据损坏时停止。日后纳入版本管理前先忽略整个报告目录。
 
 ```bash
 # 在母库根执行，目标路径可以有空格
@@ -247,7 +276,7 @@ bash scripts/bootstrap.sh --target "../demo" --init-uat shop-checkout
 
 `edit`、`inject`、`wait-login` 的默认旅程为 `default`。Git 工作树按规范化的 `git rev-parse --git-common-dir` 派生 `repo_id`，同仓库的工作树共享用户目录下的加密库，独立克隆分开。报告、授权和会话按工作树与旅程隔离。密文、密钥、程序本体与登录态不得进入报告目录。
 
-`--header` 仅接受绑定来源的 `token` 类型和 `Authorization` 或 `X-*` 头名。完整头值由用户在 `edit` 中录入，只向授权页当前路径发一次同源 GET，不带查询串，不跟随重定向。凭据禁止经对话、参数、环境变量、剪贴板、文件或日志传递。授权前至登录结束全程停采，恢复前丢弃登录期缓冲。证据须先在受信端脱敏，`redact` 仅作补救与复核。完整流程见 [$browser-uat](skills/browser-uat/SKILL.md)。
+`--header` 仅接受绑定来源的 `token` 类型和 `Authorization` 或 `X-*` 头名。完整头值由用户在 `edit` 中录入，只向授权页当前路径发一次同源 GET，不带查询串，不跟随重定向。凭据禁止经对话、参数、环境变量、剪贴板、文件或日志传递。授权前至登录结束全程停采，恢复前丢弃登录期缓冲。证据须先在受信端脱敏，`zeroize` / `redact` 只是降低泄露窗口的纵深防御，不能替代隔离、停采和落盘前过滤。完整流程见 [$browser-uat](skills/browser-uat/SKILL.md)。
 
 ### 退出码
 
@@ -259,4 +288,4 @@ bash scripts/bootstrap.sh --target "../demo" --init-uat shop-checkout
 | `1` | 通用错误，包括超时或缺程序。脚本将 CLI 未知退出码归入此类 |
 | `2` | 缺少 UAT 凭据、非 TTY、密钥环不可用或需人工介入 |
 | `3` | 文件、来源或活动旅程冲突，确认后再操作 |
-| `4` | 防泄露或安全拦截，停止并核查隔离条件 |
+| `4` | 防泄露、路径安全或校验拦截。遇到 `ERR_CHECKSUM` 时核对同版 `SHA256SUMS` 与发行文件 |
