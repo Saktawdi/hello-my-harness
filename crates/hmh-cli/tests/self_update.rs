@@ -100,13 +100,17 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let home = tempfile::tempdir().unwrap();
-    let exe = home.path().join(format!("hmh{}", env::consts::EXE_SUFFIX));
+    // macOS exposes the temporary directory through the `/var` system alias.
+    // Use its real path so the production symlink guard can keep rejecting
+    // unknown linked parents without rejecting this test fixture.
+    let home_path = fs::canonicalize(home.path()).unwrap();
+    let exe = home_path.join(format!("hmh{}", env::consts::EXE_SUFFIX));
     let original = fs::copy(env::current_exe().unwrap(), &exe).unwrap();
     let current = concat!("v", env!("CARGO_PKG_VERSION"));
     let newer = "v10.2.1";
     let valid = format!("{ABC}  {asset}\n");
     #[cfg(windows)]
-    let old = home.path().join("hmh.exe.old");
+    let old = home_path.join("hmh.exe.old");
     #[cfg(windows)]
     fs::write(&old, b"previous").unwrap();
     let check = invoke(&exe, &["--check"], newer, "", 0, 1);
@@ -155,7 +159,7 @@ fn main() -> ExitCode {
         let result = invoke(&exe, &["--yes"], newer, &sums, 4, requests);
         assert_eq!(result["code"], "ERR_CHECKSUM");
         assert_eq!(fs::metadata(&exe).unwrap().len(), original);
-        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&home_path).unwrap().count(), 1);
     }
     let result = invoke(
         &exe,
@@ -170,7 +174,7 @@ fn main() -> ExitCode {
     #[cfg(windows)]
     {
         assert_eq!(fs::metadata(&old).unwrap().len(), original);
-        assert!(!home.path().join("hmh.exe.new").exists());
+        assert!(!home_path.join("hmh.exe.new").exists());
         hmh_core::update::cleanup_old_binary(&exe);
         assert!(!old.exists());
     }
@@ -182,6 +186,6 @@ fn main() -> ExitCode {
             0o755
         );
     }
-    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&home_path).unwrap().count(), 1);
     ExitCode::SUCCESS
 }
