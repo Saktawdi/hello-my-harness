@@ -4,12 +4,14 @@ use crate::{
     registry::{Change, canonical, hash, present, transaction, under},
     source::{Kind, Visibility, git},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use similar::TextDiff;
 use std::{collections::BTreeSet, fs, path::Path};
 use zeroize::Zeroizing;
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub export: Option<std::path::PathBuf>,
     pub apply: Option<String>,
@@ -167,7 +169,7 @@ impl Engine {
                 return Err(Code::ErrReadOnly.into());
             }
             if expected != &preview {
-                return Err(Code::ErrDriftConflict.into());
+                return Err(Code::ErrDriftConflict.with(json!({"item":"preview"})));
             }
             if !entries.is_empty() {
                 transaction(

@@ -324,6 +324,7 @@ fn shared_git_common_dir_and_worktree_local_reports() {
             &[
                 "fetch",
                 "--quiet",
+                "--update-shallow",
                 "--no-tags",
                 upstream.to_str().unwrap(),
                 "HEAD",
@@ -382,7 +383,12 @@ fn uat_gate_schema_launchers_redaction_and_archive() {
     let active = l.repo.join("uat-report/active");
     for file in ["uat-vault.cmd", "uat-vault.sh"] {
         let body = fs::read_to_string(l.repo.join("uat-report").join(file)).unwrap();
-        assert_eq!(body.lines().count(), 3);
+        assert!(body.contains(if file.ends_with(".sh") {
+            "command -v hmh"
+        } else {
+            "where.exe\" hmh"
+        }));
+        assert!(body.contains(".hello-my-harness"));
         assert!(body.contains("uat edit --cwd"));
     }
     l.engine
@@ -423,6 +429,109 @@ fn uat_gate_schema_launchers_redaction_and_archive() {
             .exists()
     );
     assert_eq!(fs::read_dir(active).unwrap().count(), 0);
+}
+
+#[test]
+fn only_actual_journey_directories_block_init_and_archive() {
+    let l = Lab::new();
+    fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
+    l.engine.uat_init(&l.repo, None).unwrap();
+    let active = l.repo.join("uat-report/active");
+    for file in [".DS_Store", "Thumbs.db", ".gitkeep", "notes.txt"] {
+        fs::write(active.join(file), "keep").unwrap();
+    }
+    l.engine.uat_init(&l.repo, Some("alpha")).unwrap();
+    l.engine.uat_init(&l.repo, Some("alpha")).unwrap();
+    let err = l.engine.uat_init(&l.repo, Some("beta")).unwrap_err();
+    assert_eq!(err.code, Code::ErrActiveJourney);
+    assert_eq!(err.params["journeys"], serde_json::json!(["alpha"]));
+    fs::create_dir(active.join("beta")).unwrap();
+    let err = l
+        .engine
+        .uat_archive(&l.repo, Some("alpha"), "done")
+        .unwrap_err();
+    assert_eq!(err.params["journeys"], serde_json::json!(["beta"]));
+    let err = l.engine.uat_archive(&l.repo, None, "done").unwrap_err();
+    assert_eq!(err.params["journeys"], serde_json::json!(["alpha", "beta"]));
+    fs::remove_dir(active.join("beta")).unwrap();
+    l.engine.uat_archive(&l.repo, None, "done").unwrap();
+    assert_eq!(fs::read_dir(active).unwrap().count(), 4);
+}
+
+#[test]
+fn tampered_launchers_are_never_replaced_or_executed() {
+    for file in ["uat-vault.cmd", "uat-vault.sh"] {
+        let l = Lab::new();
+        fs::write(l.repo.join(".gitignore"), "/uat-report/\n").unwrap();
+        l.engine.uat_init(&l.repo, None).unwrap();
+        let path = l.repo.join("uat-report").join(file);
+        fs::write(&path, "retain").unwrap();
+        let err = l.engine.uat_init(&l.repo, Some("alpha")).unwrap_err();
+        assert_eq!(err.code, Code::ErrConflict);
+        assert_eq!(err.params["item"], file);
+        assert_eq!(fs::read(path).unwrap(), b"retain");
+        assert!(!l.repo.join("uat-report/active/alpha").exists());
+    }
+}
+
+#[test]
+fn desk_value_contracts_round_trip_and_error_display_is_safe() {
+    fn traits<
+        T: std::fmt::Debug + Clone + PartialEq + Eq + serde::Serialize + serde::de::DeserializeOwned,
+    >() {
+    }
+    traits::<registry::Config>();
+    traits::<registry::Registry>();
+    traits::<registry::Theme>();
+    traits::<registry::Language>();
+    traits::<host::Host>();
+    traits::<source::Source>();
+    traits::<project::Project>();
+    traits::<project::Init>();
+    traits::<flywheel::Options>();
+    traits::<uat::Request>();
+    traits::<uat::Status>();
+    traits::<Error>();
+    traits::<Code>();
+    let err = Code::ErrKeyring.with(serde_json::json!({"reason":"synthetic-probe"}));
+    let obj: &dyn std::error::Error = &err;
+    assert_eq!(obj.to_string(), "ERR_KEYRING");
+    let encoded = serde_json::to_value(&err).unwrap();
+    assert_eq!(encoded["code"], "ERR_KEYRING");
+    assert_eq!(serde_json::from_value::<Error>(encoded).unwrap(), err);
+    let data = serde_json::json!({"language":"en-US","theme":"Light","future":42});
+    let config: registry::Config = serde_json::from_value(data).unwrap();
+    let json = serde_json::to_value(&config).unwrap();
+    assert_eq!(json["language"], "en-US");
+    assert_eq!(json["future"], 42);
+    assert_eq!(
+        serde_json::from_value::<registry::Config>(json).unwrap(),
+        config
+    );
+    assert_eq!(serde_json::to_value(Stage::Mvp).unwrap(), "MVP");
+}
+
+#[test]
+fn keyring_classifications_never_forward_provider_payloads() {
+    for (error, expected) in [
+        (keyring::Error::NoEntry, "KEYRING_MISSING"),
+        (
+            keyring::Error::BadEncoding(b"private-probe".to_vec()),
+            "KEYRING_ENCODING",
+        ),
+        (
+            keyring::Error::NoStorageAccess(std::io::Error::other("private-probe").into()),
+            "KEYRING_ACCESS",
+        ),
+        (
+            keyring::Error::PlatformFailure(std::io::Error::other("private-probe").into()),
+            "KEYRING_PLATFORM",
+        ),
+    ] {
+        let err = keyring_error(error);
+        assert_eq!(err.code, Code::ErrKeyring);
+        assert_eq!(err.params, serde_json::json!({"reason":expected}));
+    }
 }
 
 #[test]
@@ -501,12 +610,26 @@ fn first_sync_and_rapid_replacements_have_independent_rollback_points() {
         l.engine.global_sync("codex", true, true).unwrap();
     }
     let dir = l.engine.data.join("backups/codex");
-    let mut files: Vec<_> = fs::read_dir(dir)
+    let mut files: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
     files.sort();
     assert_eq!(files.len(), 3);
+    fs::create_dir(dir.join("z.bak")).unwrap();
+    fs::write(dir.join("notes.txt"), "ignore").unwrap();
+    fs::write(dir.join("empty.bak"), "").unwrap();
+    let available = l.engine.global_backups("codex").unwrap();
+    assert_eq!(available.len(), 3);
+    assert_eq!(available[0], files[2].to_str().unwrap());
+    assert_eq!(
+        l.engine.global_status("codex", true).unwrap()["backup"],
+        available[0]
+    );
+    assert_eq!(
+        l.engine.global_backups("unknown").unwrap_err().code,
+        Code::ErrHostUnknown
+    );
     l.engine.global_rollback("codex", None).unwrap();
     assert_eq!(fs::read(&rule).unwrap(), b"second");
     l.engine
@@ -521,6 +644,32 @@ fn first_sync_and_rapid_replacements_have_independent_rollback_points() {
     assert!(!rule.exists());
     assert!(!l.engine.home.join(".agents").exists());
     assert!(!l.engine.home.join(".codex").exists());
+}
+
+#[test]
+fn latest_backup_survives_local_to_utc_filename_transition() {
+    let l = Lab::new();
+    l.source();
+    let first = l.engine.global_sync("codex", true, false).unwrap();
+    let dir = l.engine.data.join("backups/codex");
+    let legacy = dir.join("20990101-120000-000-000.bak");
+    fs::rename(dir.join(first["backup"].as_str().unwrap()), &legacy).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&legacy)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    fs::write(l.seed.join("global/AGENTS.global.md"), "new").unwrap();
+    let latest = l.engine.global_sync("codex", true, true).unwrap();
+    assert_eq!(
+        l.engine.global_backups("codex").unwrap()[0],
+        latest["backup"]
+    );
+    assert_eq!(
+        l.engine.global_rollback("codex", None).unwrap()["backup"],
+        latest["backup"]
+    );
 }
 
 #[cfg(any(unix, windows))]
@@ -562,10 +711,9 @@ fn host_backup_rollback_and_manual_changes() {
     assert!(l.engine.global_sync("codex", true, false).is_ok());
     let projected = fs::read(&rule).unwrap();
     fs::write(&rule, "manual").unwrap();
-    assert_eq!(
-        l.engine.global_rollback("codex", None).unwrap_err().code,
-        Code::ErrDriftConflict
-    );
+    let err = l.engine.global_rollback("codex", None).unwrap_err();
+    assert_eq!(err.code, Code::ErrDriftConflict);
+    assert_eq!(err.params["item"], "rule");
     fs::write(&rule, &projected).unwrap();
     l.engine.global_rollback("codex", None).unwrap();
     assert_eq!(fs::read(&rule).unwrap(), b"retain");
@@ -575,6 +723,132 @@ fn host_backup_rollback_and_manual_changes() {
             .unwrap()
             .contains("disable-model-invocation: true")
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_is_a_conflict_and_rollback_restores_only_the_junction() {
+    let l = Lab::new();
+    l.source();
+    let dest = l.engine.home.join(".agents/skills/tailor");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let target = l.seed.join("skills/tailor");
+    let marker = target.join("untouched.txt");
+    fs::write(&marker, "keep").unwrap();
+    junction::create(&target, &dest).unwrap();
+    for copy in [true, false] {
+        let status = l.engine.global_status("codex", copy).unwrap();
+        assert_eq!(status["items"]["tailor"], "CONFLICT");
+        assert_eq!(
+            l.engine.global_sync("codex", copy, false).unwrap_err().code,
+            Code::ErrConflict
+        );
+    }
+    let receipt = l.engine.global_sync("codex", true, true).unwrap();
+    assert!(!registry::is_link(&fs::symlink_metadata(&dest).unwrap()));
+    assert_eq!(fs::read(&marker).unwrap(), b"keep");
+    fs::write(&marker, "changed only at target").unwrap();
+    l.engine
+        .global_rollback("codex", receipt["backup"].as_str())
+        .unwrap();
+    assert_eq!(junction::get_target(&dest).unwrap(), target);
+    assert_eq!(fs::read(&marker).unwrap(), b"changed only at target");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn parent_alias_is_named_and_dangling_skill_remains_a_directory_link() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
+    let l = Lab::new();
+    l.source();
+    let parent = l.engine.home.join(".codex");
+    symlink(&l.repo, &parent).unwrap();
+    let err = l.engine.global_sync("codex", true, true).unwrap_err();
+    assert_eq!(err.code, Code::ErrUnsafePath);
+    assert_eq!(err.params["path"], parent.to_str().unwrap());
+    assert_eq!(err.params["reason"], "SYMLINK");
+    assert!(!l.repo.join("AGENTS.md").exists());
+    #[cfg(windows)]
+    fs::remove_dir(&parent).unwrap();
+    #[cfg(unix)]
+    fs::remove_file(&parent).unwrap();
+    let link = l.engine.home.join(".agents/skills/tailor");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let absent = l.repo.join("absent");
+    symlink(&absent, &link).unwrap();
+    let sync = l.engine.global_sync("codex", true, true).unwrap();
+    let file = l
+        .engine
+        .data
+        .join("backups/codex")
+        .join(sync["backup"].as_str().unwrap());
+    let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert!(
+        saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["item"] == "tailor" && r["previous"]["Link"]["directory"] == true)
+    );
+    l.engine.global_rollback("codex", None).unwrap();
+    assert_eq!(fs::read_link(link).unwrap(), absent);
+}
+
+#[test]
+fn copied_skills_keep_safe_nested_assets_and_rewrite_links() {
+    let l = Lab::new();
+    l.source();
+    let src = l.seed.join("skills/tailor");
+    fs::create_dir_all(src.join("examples/deep")).unwrap();
+    fs::write(src.join("examples/deep/guide.md"), "guide").unwrap();
+    fs::write(src.join(".env.local"), "private").unwrap();
+    fs::write(src.join("examples/secret.txt"), "private").unwrap();
+    fs::write(
+        src.join("examples/file.txt"),
+        ["token", "=synthetic123"].concat(),
+    )
+    .unwrap();
+    for (id, copy) in [("codex", true), ("claude", false)] {
+        assert!(l.engine.global_backups(id).unwrap().is_empty());
+        l.engine.global_sync(id, copy, false).unwrap();
+        let out = l.engine.hosts().unwrap()[id].skills.join("tailor");
+        assert_eq!(
+            fs::read(out.join("examples/deep/guide.md")).unwrap(),
+            b"guide"
+        );
+        assert!(out.join("agents/openai.yaml").is_file());
+        for excluded in [".env.local", "examples/secret.txt", "examples/file.txt"] {
+            assert!(!out.join(excluded).exists());
+        }
+        let body = fs::read_to_string(out.join("SKILL.md")).unwrap();
+        assert!(body.contains("file:///"));
+        assert_eq!(
+            body.contains("disable-model-invocation: true"),
+            id == "claude"
+        );
+        assert!(l.engine.global_sync(id, copy, false).unwrap()["backup"].is_null());
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn copy_rejects_linked_auxiliary_trees_before_any_installation() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as symlink;
+    let l = Lab::new();
+    l.source();
+    symlink(&l.repo, l.seed.join("skills/tailor/examples")).unwrap();
+    for (id, copy) in [("codex", true), ("claude", false)] {
+        let err = l.engine.global_sync(id, copy, true).unwrap_err();
+        assert_eq!(err.code, Code::ErrUnsafePath);
+        assert!(!l.engine.hosts().unwrap()[id].rule.exists());
+        assert!(l.engine.global_backups(id).unwrap().is_empty());
+    }
 }
 
 #[test]

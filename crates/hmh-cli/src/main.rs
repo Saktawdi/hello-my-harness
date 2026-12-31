@@ -405,6 +405,11 @@ fn project_command(e: &Engine, cwd: &Path, op: Project) -> Result<Value> {
     }
 }
 
+fn approved(input: &str) -> bool {
+    let input = input.trim();
+    input.eq_ignore_ascii_case("y") || input.eq_ignore_ascii_case("yes")
+}
+
 fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
     match op {
         Uat::Init { journey } => e.uat_init(cwd, journey.as_deref()),
@@ -420,7 +425,12 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
             Ok(json!({"key":key}))
         }
         Uat::Status => {
-            let keys = e.uat_status(cwd)?;
+            let keys = e.uat_status(cwd).map_err(|mut err| {
+                if err.params.get("keys").is_none() {
+                    err.params["keys"] = json!([]);
+                }
+                err
+            })?;
             let missing = keys.iter().any(|s| s.status == uat::Readiness::Missing);
             let corrupt = keys.iter().any(|s| s.status == uat::Readiness::Corrupt);
             let report = json!({"keys":keys});
@@ -440,6 +450,9 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
             cdp,
             journey,
         } => {
+            if let Some(key) = key.as_deref() {
+                uat::check_key(key)?;
+            }
             tty()?;
             let fields = e.uat_status(cwd)?;
             if let Some(ref url) = origin {
@@ -451,17 +464,11 @@ fn uat_command(e: &Engine, cwd: &Path, op: Uat) -> Result<Value> {
                 err.flush()?;
                 let mut confirm = String::new();
                 io::stdin().read_line(&mut confirm)?;
-                if confirm.trim() != "yes" {
+                if !approved(&confirm) {
                     return Err(Code::ErrManualRequired.into());
                 }
             }
             if let Some(key) = key {
-                if !key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                {
-                    return Err(Code::ErrArguments.into());
-                }
                 let field =
                     if desc.is_some() || kind.is_some() || !fields.iter().any(|s| s.key == key) {
                         Some(uat::Request {
@@ -617,10 +624,15 @@ fn emit(mut result: Result<Value>, compact: bool) -> ExitCode {
             v["ok"] = json!(true);
             (v.take(), 0)
         }
-        Err(e) => (
-            json!({"ok":false,"code":e.code,"params":e.params}),
-            status(e),
-        ),
+        Err(e) => {
+            let mut data = json!({"ok":false,"code":e.code,"params":e.params});
+            // Status consumers can always read `keys`. Retain params.keys for
+            // existing clients that dispatch on the error envelope.
+            if let Some(keys) = e.params.get("keys") {
+                data["keys"] = keys.clone();
+            }
+            (data, status(e))
+        }
     };
     let mut output = io::stdout().lock();
     let payload = if compact {
@@ -674,4 +686,17 @@ fn main() -> ExitCode {
         }
     }
     emit(result, compact)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn consent_requires_an_explicit_affirmative() {
+        for answer in ["y", "Y\r\n", " YES ", "yEs"] {
+            assert!(super::approved(answer));
+        }
+        for answer in ["", "n", "yes please", "yeah", "1"] {
+            assert!(!super::approved(answer));
+        }
+    }
 }

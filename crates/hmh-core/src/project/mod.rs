@@ -33,7 +33,8 @@ pub enum Stage {
     Production,
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Init {
     pub mode: Mode,
     pub stage: Stage,
@@ -43,7 +44,7 @@ pub struct Init {
     pub source: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     pub path: PathBuf,
     pub mode: Mode,
@@ -63,7 +64,7 @@ pub struct Project {
     pub extensions: BTreeMap<String, Value>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Drift {
     UpToDate,
@@ -73,7 +74,7 @@ pub enum Drift {
     DriftConflict,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Difference {
     pub path: String,
     pub state: Drift,
@@ -183,7 +184,7 @@ impl Project {
             format!("{old}{block}")
         } else {
             if old.matches(&block).count() != 1 {
-                return Err(Code::ErrDriftConflict.into());
+                return Err(Code::ErrDriftConflict.with(json!({"item":"info/exclude"})));
             }
             old.replacen(&block, "", 1)
         };
@@ -468,7 +469,7 @@ impl Engine {
         for (d, ch) in p.changes(&src, false)? {
             match d.state {
                 Drift::DriftConflict | Drift::DriftMissing => {
-                    return Err(Code::ErrDriftConflict.with(json!({"file":d.path})));
+                    return Err(Code::ErrDriftConflict.with(json!({"file":d.path,"item":d.path})));
                 }
                 Drift::DriftBehind => {
                     let bytes = ch.after.as_ref().ok_or(Code::ErrSourceInvalid)?;
@@ -516,7 +517,7 @@ impl Engine {
             let bytes = fs::read(&dest)?;
             if hash(&bytes) != *digest || (p.mode == Mode::LocalOnly && git::tracked(&path, file)?)
             {
-                return Err(Code::ErrDriftConflict.with(json!({"file":file})));
+                return Err(Code::ErrDriftConflict.with(json!({"file":file,"item":file})));
             }
             changes.push(Change {
                 path: dest,

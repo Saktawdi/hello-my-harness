@@ -26,6 +26,7 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(windows)'.dependencies]
+junction = "2.1"
 keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

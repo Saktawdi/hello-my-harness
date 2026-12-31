@@ -59,15 +59,15 @@ startup_timeout_sec = 45
 # approval_policy = "on-request"
 # 查 GitHub 最新状态时按需运行 codex --search，或在独立调研 Profile 中设 web_search = "live"。
 
-# Magpie 路由（可选，保持注释）
-# 仅当自己的 Magpie 提供兼容 Responses API 的网关时，在独立 magpie.config.toml
-# 中按实际文档填入以下内容。确认数据去向、可用模型与鉴权后才用 codex -p magpie。
-# 此处 model_provider 只是本地别名。若 Magpie 已管理 Codex 配置，避免再叠加第二套网关。
+# 自定义路由（可选，保持注释）
+# 仅当所用网关兼容 Responses API 时，按提供商文档配置。
+# 确认数据去向、可用模型与鉴权。custom_provider 是本地别名。
+# 若已有工具管理 Codex 配置，避免再叠加第二套网关。
 # 若网关支持模型分组，填写网关提供的路由标识，按网关配置决定优先级与回退。
-# model_provider = "magpie"
+# model_provider = "custom_provider"
 # model = "<网关确认可用的模型标识>"
-# [model_providers.magpie]
-# name = "Magpie"
+# [model_providers.custom_provider]
+# name = "custom_provider"
 # base_url = "<已核实的 API 基址>"
-# env_key = "MAGPIE_API_KEY"
+# env_key = "CUSTOM_PROVIDER_API_KEY"
 # wire_api = "responses"

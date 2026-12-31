@@ -2,7 +2,7 @@
 
 ## 成熟度档位
 
-当前档位 `{{STAGE}}`（Prototype / MVP / Production）。`Git Commit Mode: confirm`，按实际分支约定填写 `git_commit_mode`。
+当前档位 `{{STAGE}}`（Prototype / MVP / Production）。默认 `git_commit_mode: confirm`，按实际分支约定调整。
 
 ## 版本单一事实来源（Version SSoT）
 

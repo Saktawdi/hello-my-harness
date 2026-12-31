@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{fs, path::Path};
 
-#[derive(Clone, Default, Serialize, Deserialize, Debug)]
+#[derive(Clone, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
 pub struct Slots {
     pub spec: Option<String>,
     pub architecture: Option<String>,
@@ -59,7 +59,7 @@ pub fn probe(root: &Path) -> Result<Slots> {
     Ok(slots)
 }
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Level {
     Ok,
@@ -68,7 +68,7 @@ pub enum Level {
     Disabled,
 }
 
-#[derive(Serialize, Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Budget {
     pub bytes: u64,
     pub limit: u64,

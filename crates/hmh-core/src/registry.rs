@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
     Light,
     Dark,
@@ -20,7 +20,7 @@ pub enum Theme {
     System,
 }
 
-#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy)]
+#[derive(Default, Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 pub enum Language {
     #[default]
     #[serde(rename = "zh-CN")]
@@ -29,7 +29,7 @@ pub enum Language {
     English,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub sources: Vec<Source>,
@@ -42,7 +42,7 @@ pub struct Config {
     pub extensions: BTreeMap<String, Value>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Registry {
     pub projects: Vec<Project>,
@@ -162,7 +162,8 @@ pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        meta.file_attributes() & 0x400 != 0
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
@@ -192,9 +193,19 @@ pub(crate) fn guard(path: &Path) -> Result<()> {
             }
         }
     }
-    for p in path.ancestors() {
+    // Check from the root so a linked parent is reported before looking below it.
+    for p in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
         match fs::symlink_metadata(p) {
-            Ok(m) if is_link(&m) => return Err(Code::ErrUnsafePath.into()),
+            Ok(m) if is_link(&m) => {
+                let reason = if m.is_symlink() {
+                    "SYMLINK"
+                } else {
+                    "REPARSE_POINT"
+                };
+                return Err(Code::ErrUnsafePath.with(serde_json::json!({
+                    "path": p.to_string_lossy(), "reason": reason
+                })));
+            }
             Ok(_) => (),
             Err(e) if e.kind() == ErrorKind::NotFound => (),
             Err(e) => return Err(e.into()),
@@ -276,7 +287,9 @@ impl Change {
             None
         };
         if &now != expected {
-            return Err(Code::ErrDriftConflict.into());
+            return Err(Code::ErrDriftConflict.with(serde_json::json!({
+                "item": self.path.file_name().and_then(|s| s.to_str())
+            })));
         }
         match next {
             Some(bytes) => atomic(&self.path, bytes, expected.is_some()),

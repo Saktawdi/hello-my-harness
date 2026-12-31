@@ -1,7 +1,7 @@
 use super::{Kind, Repo};
 use crate::{
     Code, Result,
-    registry::{guard, load, present, save},
+    registry::{Change, guard, present, save},
 };
 use aes_gcm::{
     AeadInPlace, Aes256Gcm, KeyInit, Nonce,
@@ -11,8 +11,16 @@ use data_encoding::{BASE32_NOPAD, BASE64};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
 use zeroize::{Zeroize, Zeroizing};
+
+fn random_error(_: aes_gcm::aead::rand_core::Error) -> crate::Error {
+    Code::ErrKeyring.with(serde_json::json!({"reason":"RANDOM_UNAVAILABLE"}))
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Sealed {
@@ -37,9 +45,7 @@ impl Sealed {
     ) -> Result<Self> {
         let cipher = Aes256Gcm::new_from_slice(master).map_err(|_| Code::ErrVaultIntegrity)?;
         let mut nonce = [0; 12];
-        OsRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|_| Code::ErrKeyring)?;
+        OsRng.try_fill_bytes(&mut nonce).map_err(random_error)?;
         let mut buf = Zeroizing::new(Vec::with_capacity(bytes.len() + 16));
         buf.extend_from_slice(bytes);
         cipher
@@ -105,30 +111,62 @@ pub(super) struct Vault {
 }
 
 impl Vault {
-    pub fn load(repo: &Repo, create: bool) -> Result<Self> {
-        let path = repo.vault.join("secrets.enc.json");
-        guard(&path)?;
-        let exists = present(&path)?;
-        let data: Envelope = load(&path)?;
+    fn read(path: &Path) -> Result<(Envelope, Option<Vec<u8>>)> {
+        guard(path)?;
+        if !present(path)? {
+            return Ok((Envelope::default(), None));
+        }
+        let bytes = fs::read(path)?;
+        let data: Envelope = serde_json::from_slice(&bytes).map_err(|_| Code::ErrVaultIntegrity)?;
         if data.version != 1 {
             return Err(Code::ErrVaultIntegrity.into());
         }
+        Ok((data, Some(bytes)))
+    }
+
+    // Deleting a single opaque record never needs to expose plaintext, rotate
+    // the master key, or touch a different worktree's grants.
+    pub fn removal(repo: &Repo, key: &str) -> Result<Option<Change>> {
+        let path = repo.vault.join("secrets.enc.json");
+        let (mut data, before) = Self::read(&path)?;
+        if data.records.remove(key).is_none() {
+            return Ok(None);
+        }
+        let after = if data.records.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_vec_pretty(&data)?)
+        };
+        Ok(Some(Change {
+            path,
+            before,
+            after,
+        }))
+    }
+
+    pub fn load(repo: &Repo, create: bool) -> Result<Self> {
+        let path = repo.vault.join("secrets.enc.json");
+        let (data, bytes) = Self::read(&path)?;
+        let exists = bytes.is_some();
+        drop(bytes);
         let mut master = Zeroizing::new(Vec::new());
         if create || exists {
             let entry = keyring::Entry::new("hello-my-harness.uat", &repo.id)
-                .map_err(|_| Code::ErrKeyring)?;
+                .map_err(crate::keyring_error)?;
             master = match entry.get_secret() {
                 Ok(bytes) => Zeroizing::new(bytes),
                 Err(keyring::Error::NoEntry) if !exists && create => {
                     let mut key = Zeroizing::new(vec![0; 32]);
-                    OsRng
-                        .try_fill_bytes(&mut key)
-                        .map_err(|_| Code::ErrKeyring)?;
-                    entry.set_secret(&key).map_err(|_| Code::ErrKeyring)?;
+                    OsRng.try_fill_bytes(&mut key).map_err(random_error)?;
+                    entry.set_secret(&key).map_err(crate::keyring_error)?;
                     key
                 }
-                Err(keyring::Error::NoEntry) => return Err(Code::SecretMissing.into()),
-                Err(_) => return Err(Code::ErrKeyring.into()),
+                Err(keyring::Error::NoEntry) => {
+                    return Err(
+                        Code::SecretMissing.with(serde_json::json!({"reason":"KEYRING_MISSING"}))
+                    );
+                }
+                Err(e) => return Err(crate::keyring_error(e)),
             };
             if master.len() != 32 {
                 return Err(Code::ErrVaultIntegrity.into());

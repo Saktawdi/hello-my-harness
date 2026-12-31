@@ -2,7 +2,9 @@ mod cdp;
 mod vault;
 use crate::{
     Code, Engine, Result,
-    registry::{atomic, canonical, guard, hash, load, path_id, present, save, under},
+    registry::{
+        Change, atomic, canonical, guard, hash, path_id, present, save, transaction, under,
+    },
     source::git,
 };
 pub use cdp::{Destination, Injection};
@@ -17,8 +19,23 @@ use std::{
 use vault::Vault;
 use zeroize::Zeroizing;
 
-const CMD: &str = "@echo off\r\ncd /d \"%~dp0..\" || exit /b 1\r\n\"%USERPROFILE%\\.hello-my-harness\\bin\\hmh.exe\" uat edit --cwd \"%CD%\"\r\n";
-const SH: &str = "#!/bin/sh\ncd -P -- \"$(dirname -- \"$0\")/..\" || exit 1\nexec \"$HOME/.hello-my-harness/bin/hmh\" uat edit --cwd \"$PWD\"\n";
+// `where hmh` also searches the current directory. Resolve the executable
+// explicitly through PATH so the project cannot shadow the trusted editor.
+const CMD: &str = concat!(
+    "@echo off\r\nsetlocal DisableDelayedExpansion\r\n",
+    "cd /d \"%~dp0..\" || exit /b 1\r\n",
+    "set \"cli=\"\r\n",
+    "\"%SystemRoot%\\System32\\where.exe\" hmh >nul 2>&1 && (\r\n",
+    "  for %%I in (hmh.exe hmh.cmd hmh.bat) do if not defined cli set \"cli=%%~$PATH:I\"\r\n",
+    ")\r\n",
+    "if not defined cli set \"cli=%USERPROFILE%\\.hello-my-harness\\bin\\hmh.exe\"\r\n",
+    "\"%cli%\" uat edit --cwd \"%CD%\"\r\n",
+);
+const SH: &str = concat!(
+    "#!/bin/sh\ncd -P -- \"$(dirname -- \"$0\")/..\" || exit 1\n",
+    "cli=$(command -v hmh) || cli=\"$HOME/.hello-my-harness/bin/hmh\"\n",
+    "exec \"$cli\" uat edit --cwd \"$PWD\"\n",
+);
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,20 +48,20 @@ pub enum Kind {
     Totp,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub desc: String,
     #[serde(rename = "type")]
     pub kind: Kind,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     pub key: String,
     pub desc: String,
     pub status: Readiness,
 }
-#[derive(Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Readiness {
     Missing,
@@ -127,7 +144,7 @@ fn journey_name(s: &str) -> Result<()> {
     }
     crate::registry::name(s)
 }
-fn check_key(key: &str) -> Result<()> {
+pub fn check_key(key: &str) -> Result<()> {
     if key.is_empty()
         || key.len() > 80
         || !key
@@ -138,12 +155,30 @@ fn check_key(key: &str) -> Result<()> {
     }
     Ok(())
 }
+
+// Only recognize complete, conventional field labels here. Keep the stricter
+// scanner unchanged for reports, source assets and preflight.
+fn field_label(desc: &str) -> bool {
+    let Some((label, purpose)) = desc.split_once([':', '=']) else {
+        return false;
+    };
+    let label = label.trim().to_ascii_lowercase();
+    let purpose = purpose.trim().to_ascii_lowercase();
+    matches!(
+        (label.as_str(), purpose.as_str()),
+        (
+            "password" | "passwd",
+            "login form" | "login page" | "sign-in form" | "sign in form"
+        ) | ("token", "admin" | "user" | "guest" | "login form")
+    )
+}
+
 fn validate_request(key: &str, r: &Request) -> Result<()> {
     check_key(key)?;
     if r.desc.trim().is_empty()
         || r.desc.len() > 256
         || r.desc.chars().any(char::is_control)
-        || crate::doctor::sensitive(&r.desc)
+        || (crate::doctor::sensitive(&r.desc) && !field_label(&r.desc))
         || crate::doctor::sensitive(key)
     {
         return Err(Code::ErrSecretInput.into());
@@ -151,16 +186,54 @@ fn validate_request(key: &str, r: &Request) -> Result<()> {
     Ok(())
 }
 
+fn value_in_metadata(key: &str, desc: &str, value: &str) -> bool {
+    key == value
+        || desc.trim() == value
+        || desc
+            .split_once([':', '='])
+            .is_some_and(|(_, tail)| tail.trim() == value)
+        || (value.chars().count() >= 8 && (desc.contains(value) || key.contains(value)))
+}
+
+fn active_journeys(active: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    if present(active)? {
+        for entry in fs::read_dir(active)? {
+            let entry = entry?;
+            let meta = fs::symlink_metadata(entry.path())?;
+            if meta.is_dir() && !crate::registry::is_link(&meta) {
+                names.push(
+                    entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| Code::ErrUnsafePath)?,
+                );
+            }
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
 impl Repo {
     fn schema_path(&self) -> PathBuf {
         self.report.join("uat-secrets.schema.json")
     }
-    fn schema(&self) -> Result<Schema> {
-        let fields: Schema = load(&self.schema_path())?;
+    fn read_schema(&self) -> Result<(Schema, Option<Vec<u8>>)> {
+        let path = self.schema_path();
+        guard(&path)?;
+        if !present(&path)? {
+            return Ok((Schema::new(), None));
+        }
+        let bytes = fs::read(path)?;
+        let fields: Schema = serde_json::from_slice(&bytes)?;
         for (key, field) in &fields {
             validate_request(key, field)?;
         }
-        Ok(fields)
+        Ok((fields, Some(bytes)))
+    }
+    fn schema(&self) -> Result<Schema> {
+        Ok(self.read_schema()?.0)
     }
     fn journey(&self, slug: &str) -> Result<PathBuf> {
         journey_name(slug)?;
@@ -284,22 +357,22 @@ impl Engine {
             journey_name(s)?;
             let dir = under(&active, s)?;
             if present(&dir)? && !dir.is_dir() {
-                return Err(Code::ErrActiveJourney.into());
+                return Err(Code::ErrActiveJourney.with(json!({"item":s,"reason":"NOT_DIRECTORY"})));
             }
             // Never strand evidence by opening a second concurrent journey.
-            if active.is_dir() {
-                for entry in fs::read_dir(&active)? {
-                    if entry?.file_name() != s {
-                        return Err(Code::ErrActiveJourney.into());
-                    }
-                }
+            let mut blocking = active_journeys(&active)?;
+            blocking.retain(|name| name != s);
+            if !blocking.is_empty() {
+                return Err(Code::ErrActiveJourney.with(json!({"journeys":blocking})));
             }
         }
         let files = [("uat-vault.sh", SH), ("uat-vault.cmd", CMD)];
         for (file, body) in files {
             let path = under(&repo.report, file)?;
             if present(&path)? && (!path.is_file() || fs::read(&path)? != body.as_bytes()) {
-                return Err(Code::ErrConflict.into());
+                return Err(
+                    Code::ErrConflict.with(json!({"item":file,"reason":"LAUNCHER_CHANGED"}))
+                );
             }
         }
         fs::create_dir_all(&active)?;
@@ -336,8 +409,45 @@ impl Engine {
     pub fn uat_status(&self, cwd: &Path) -> Result<Vec<Status>> {
         let repo = self.uat_repo(cwd)?;
         let fields = repo.schema()?;
-        let vault = Vault::load(&repo, false)?;
+        let vault = Vault::load(&repo, false).map_err(|mut e| {
+            let status = if e.code == Code::ErrVaultIntegrity {
+                Readiness::Corrupt
+            } else {
+                Readiness::Missing
+            };
+            let keys: Vec<_> = fields
+                .iter()
+                .map(|(key, req)| Status {
+                    key: key.clone(),
+                    desc: req.desc.clone(),
+                    status,
+                })
+                .collect();
+            e.params["keys"] = json!(keys);
+            e
+        })?;
         Ok(readiness(fields, &vault))
+    }
+
+    /// Remove a declaration in this worktree and its shared encrypted record.
+    /// Missing keys are a no-op. Internal grants are outside the key namespace.
+    pub fn uat_remove(&self, cwd: &Path, key: &str) -> Result<()> {
+        check_key(key)?;
+        let repo = self.uat_repo(cwd)?;
+        let _lock = self.lock()?;
+        let (mut fields, before) = repo.read_schema()?;
+        let mut changes = Vec::new();
+        if fields.remove(key).is_some() {
+            changes.push(Change {
+                path: repo.schema_path(),
+                before,
+                after: Some(serde_json::to_vec_pretty(&fields)?),
+            });
+        }
+        if let Some(change) = Vault::removal(&repo, key)? {
+            changes.push(change);
+        }
+        transaction(&changes, || Ok(()))
     }
 
     pub fn uat_edit(
@@ -359,7 +469,7 @@ impl Engine {
             .or_else(|| schema.get(key).cloned())
             .ok_or(Code::ErrArguments)?;
         validate_request(key, &request)?;
-        if request.desc.contains(value.as_str()) || key.contains(value.as_str()) {
+        if value_in_metadata(key, &request.desc, &value) {
             return Err(Code::ErrSecretInput.into());
         }
         if request.kind == Kind::Totp {
@@ -395,16 +505,15 @@ impl Engine {
         let repo = self.uat_repo(cwd)?;
         let _lock = self.lock()?;
         let active = repo.report.join("active");
-        let names = fs::read_dir(active)?
-            .map(|e| e.map(|v| v.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        if names.len() != 1 {
-            return Err(Code::ErrActiveJourney.into());
+        let names = active_journeys(&active)?;
+        if names.len() != 1 || journey.is_some_and(|j| j != names[0]) {
+            let blocking: Vec<_> = names
+                .iter()
+                .filter(|s| Some(s.as_str()) != journey)
+                .collect();
+            return Err(Code::ErrActiveJourney.with(json!({"journeys":blocking})));
         }
-        let slug = names[0].to_str().ok_or(Code::ErrUnsafePath)?;
-        if journey.is_some_and(|j| j != slug) {
-            return Err(Code::ErrActiveJourney.into());
-        }
+        let slug = &names[0];
         let src = repo.journey(slug)?;
         let secrets = Vault::load(&repo, false)?.secrets()?;
         if secrets.iter().any(|(_, v)| {

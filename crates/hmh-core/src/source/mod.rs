@@ -44,7 +44,7 @@ pub enum Auth {
     Git,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub id: String,
     pub url: String,
@@ -203,7 +203,7 @@ impl Source {
 
     fn entry(&self) -> Result<keyring::Entry> {
         let scope = hash(format!("{}\n{}", self.id, self.url));
-        keyring::Entry::new("hello-my-harness.source", &scope).map_err(|_| Code::ErrKeyring.into())
+        keyring::Entry::new("hello-my-harness.source", &scope).map_err(crate::keyring_error)
     }
 
     fn fetch(&self, dir: &Path, pat: Option<&str>, anonymous: bool) -> Result<()> {
@@ -213,8 +213,10 @@ impl Source {
                 p
             } else {
                 saved = Zeroizing::new(self.entry()?.get_password().map_err(|e| match e {
-                    keyring::Error::NoEntry => Code::ErrManualRequired,
-                    _ => Code::ErrKeyring,
+                    keyring::Error::NoEntry => {
+                        Code::ErrManualRequired.with(json!({"reason":"KEYRING_MISSING"}))
+                    }
+                    _ => crate::keyring_error(e),
                 })?);
                 &saved
             };
@@ -286,7 +288,7 @@ pub(crate) fn revision(dir: &Path) -> Result<String> {
     Ok(format!("local:{}", hash(manifest.join(""))))
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inspection {
     pub id: String,
     pub visibility: Visibility,
@@ -321,7 +323,7 @@ impl Engine {
                         source
                             .entry()?
                             .set_password(token)
-                            .map_err(|_| Code::ErrKeyring)?;
+                            .map_err(crate::keyring_error)?;
                     }
                     let old = stage.path().join("previous");
                     if present(&dest)? {
@@ -419,7 +421,7 @@ impl Engine {
             if source.auth_mode == Auth::Pat {
                 match source.entry()?.delete_credential() {
                     Ok(()) | Err(keyring::Error::NoEntry) => (),
-                    Err(_) => return Err(Code::ErrKeyring.into()),
+                    Err(e) => return Err(crate::keyring_error(e)),
                 }
             }
         }

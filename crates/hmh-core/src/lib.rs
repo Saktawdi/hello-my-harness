@@ -9,7 +9,7 @@ pub mod registry;
 pub mod source;
 pub mod uat;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -31,7 +31,7 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Code {
     ErrIo,
@@ -73,10 +73,36 @@ pub enum Code {
     ErrUnsupported,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Error {
     pub code: Code,
     pub params: Value,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep untrusted metadata and local paths out of generic error logs.
+        match serde_json::to_value(self.code) {
+            Ok(Value::String(code)) => f.write_str(&code),
+            _ => write!(f, "{:?}", self.code),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn keyring_error(error: keyring::Error) -> Error {
+    use keyring::Error::*;
+    let reason = match error {
+        NoEntry => "KEYRING_MISSING",
+        NoStorageAccess(_) => "KEYRING_ACCESS",
+        PlatformFailure(_) => "KEYRING_PLATFORM",
+        BadEncoding(_) => "KEYRING_ENCODING",
+        TooLong(..) | Invalid(..) => "KEYRING_INVALID",
+        Ambiguous(_) => "KEYRING_AMBIGUOUS",
+        _ => "KEYRING_OTHER",
+    };
+    Code::ErrKeyring.with(serde_json::json!({"reason":reason}))
 }
 
 impl Code {

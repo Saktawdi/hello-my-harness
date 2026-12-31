@@ -24,9 +24,9 @@
 
 ## 快速开始
 
-### 1. 获取 `hmh`
+### 1. 仅安装 `hmh`（默认）
 
-从 [最新发行版](https://github.com/Saktawdi/hello-my-harness/releases/latest) 下载对应的单文件和 `SHA256SUMS`。先按原文件名核对 SHA-256，再改名放到推荐路径。
+从 [最新发行版](https://github.com/Saktawdi/hello-my-harness/releases/latest) 下载对应平台的单文件和同版 `SHA256SUMS`。按[校验与安装命令](./INSTALL.md#获取-cli)核对原始文件名和 SHA-256，再改名放到隔离目录。安装 CLI 不绑定母库、不改宿主规则。只做浏览器验收也可以到此为止。
 
 | 平台 | 下载文件 | 推荐安装路径 |
 | --- | --- | --- |
@@ -40,33 +40,55 @@
 cargo build --release --locked -p hmh-cli
 ```
 
-在 macOS 和 Linux 上执行 `chmod +x ~/.hello-my-harness/bin/hmh`。将安装目录加入 `PATH`，运行 `hmh --help` 确认安装。
+macOS 和 Linux 需要执行 `chmod +x ~/.hello-my-harness/bin/hmh`。可将 `~/.hello-my-harness/bin` 加入用户级 `PATH`，Windows PowerShell 可运行下面这一行。未加入 PATH 时，直接使用受信目录中的绝对路径即可。
 
-### 2. 添加规范源并同步
+```powershell
+$bin = [IO.Path]::GetFullPath("$HOME\.hello-my-harness\bin"); $path = [string][Environment]::GetEnvironmentVariable('Path', 'User'); if (($path -split ';') -notcontains $bin) { [Environment]::SetEnvironmentVariable('Path', (($path.TrimEnd(';') + ';' + $bin).Trim(';')), 'User') }
+```
 
-远程源需要 Git。以下命令将规则和 Skills 复制到 Codex 的用户目录，无需创建软链。使用其他宿主时，把 `codex` 换成上表对应的 `--host` 值。
+Unix 用 Bash 或 zsh 执行下行。重新开终端后核对实际路径和 `hmh --version`。代理安装可复制[仅安装 CLI 的提示词](./INSTALL.md#给-agent-的一键安装提示词)。
+
+```bash
+rc="${BASH_VERSION:+$HOME/.bashrc}"; rc="${rc:-${ZDOTDIR:-$HOME}/.zshrc}"; line='export PATH="$HOME/.hello-my-harness/bin:$PATH"'; grep -qxF "$line" "$rc" 2>/dev/null || printf '\n%s\n' "$line" >> "$rc"
+```
+
+### 2. 可选同步全局规则与六个技能
+
+仅在明确需要改宿主时执行。远程源需要 Git。先检查已有源，已注册同一母库时跳过 `add`。以下示例用复制模式检查 Codex，其他宿主可替换 `--host` 值。
 
 ```bash
 hmh source add upstream https://github.com/Saktawdi/hello-my-harness.git
 hmh source use upstream
+hmh global status --host codex --copy-global
+```
+
+仅在没有 `CONFLICT` 时运行同步。默认绝不覆盖。
+
+```bash
 hmh global sync --host codex --copy-global
 ```
 
-新开宿主会话，检查全局规则和六个 Skills。**仅在需要撤销时**运行下方命令。它会恢复该宿主最新的 CLI 备份。如果刚才没有改动文件，请跳过这一步，以免回退更早的改动。
+状态显示冲突或同步退出码为 `3` 时，必须停下、保留原件并报告差异。若还链接到 `my-codex-harness` 等旧仓，先核对全部目标。只有在用户明确同意后，才用下行备份并一次切换规则和六个技能，避免混用两版。
+
+```bash
+hmh global sync --host codex --copy-global --replace-global
+```
+
+**仅在需要撤销时**运行下方命令。它会恢复该宿主最新的 CLI 备份。如果刚才没有改动文件，请跳过这一步，以免回退更早的改动。
 
 ```bash
 hmh global rollback --host codex
 ```
 
-### 备选方式 · 离线安装
+### 备选方式 · 纯规范离线安装（无 CLI）
 
-已有本地仓库时，可在仓库根目录用 Bash 或 Windows Git Bash 运行脚本。脚本不联网。默认只补缺失项，保留已有内容。
+仅在不需要 `hmh` CLI 和浏览器 UAT 加密凭据库时使用。已有本地仓库时，可在仓库根目录用 Bash 或 Windows Git Bash 运行脚本。脚本不联网，默认只补缺失项并保留已有内容。
 
 ```bash
 bash scripts/bootstrap.sh --copy-global --host codex
 ```
 
-如已核对差异并决定先备份再替换，改用以下命令。脚本备份需[手动恢复](./INSTALL.md#全局冲突处理)。
+如已核对差异并明确同意先备份再替换，改用以下命令。脚本备份需[手动恢复](./INSTALL.md#全局冲突处理)。
 
 ```bash
 bash scripts/bootstrap.sh --copy-global --host codex --replace-global
@@ -88,11 +110,11 @@ INSTALL.md        安装、冲突处理、回退与自动化参考
 
 [安装指南](./INSTALL.md)涵盖脚本参数、项目初始化、冲突处理、回滚和自动化接口。另可查阅[变更工作流](./docs/change-workflow.md)与 [Codex 配置示例](./config/codex.config.toml.example)。
 
-在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。以下示例在 `v0.1.1` 标签发布后可用。
+在 Rust 项目的 `Cargo.toml` 中按已发布的 Git 标签引入 [hmh-core](./crates/hmh-core/)，通过 `hmh_core::Engine` 调用核心功能。以下示例在 `v0.1.2` 标签发布后可用。
 
 ```toml
 [dependencies]
-hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.1" }
+hmh-core = { git = "https://github.com/Saktawdi/hello-my-harness.git", tag = "v0.1.2" }
 ```
 
 ## 开源协议

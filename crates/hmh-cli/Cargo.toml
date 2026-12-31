@@ -11,7 +11,7 @@ name = "hmh"
 path = "src/main.rs"
 
 [dependencies]
-hmh-core = { path = "../hmh-core" }
+hmh-core.workspace = true
 clap = { version = "4", features = ["derive"] }
 rpassword = "8"
 serde_json.workspace = true

@@ -73,6 +73,99 @@ fn non_tty_and_cli_guardrails() {
     assert!(!temp.path().join(".hello-my-harness").exists());
 }
 
+#[test]
+fn edit_and_request_reject_the_same_invalid_keys_before_prompting() {
+    let temp = tempfile::tempdir().unwrap();
+    let call = |args: &[&str], code| run(temp.path(), temp.path(), args, code);
+    for key in ["", "bad/key", "@internal", &"x".repeat(81)] {
+        for args in [
+            vec!["uat", "edit", "--key", key],
+            vec!["uat", "request", "--key", key, "--desc", "fixture"],
+        ] {
+            assert_eq!(call(&args, 4)["code"], "ERR_SECRET_FORMAT");
+        }
+    }
+    assert_eq!(
+        call(&["uat", "edit", "--key", &"x".repeat(80)], 2)["code"],
+        "ERR_TTY_REQUIRED"
+    );
+}
+
+#[test]
+fn status_has_stable_keys_on_success_missing_and_corrupt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("profile");
+    let dir = tmp.path().join("project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let call = |args: &[&str], code| run(&home, &dir, args, code);
+    assert_eq!(call(&["uat", "status"], 0)["keys"], serde_json::json!([]));
+    call(&["uat", "request", "--key", "A", "--desc", "fixture"], 0);
+    let missing = call(&["uat", "status"], 2);
+    assert_eq!(missing["keys"], missing["params"]["keys"]);
+    assert_eq!(missing["keys"][0]["status"], "missing");
+    let vault = home
+        .join(".hello-my-harness/vault")
+        .join(hmh_core::uat::repo_id(&dir).unwrap());
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("secrets.enc.json"), "bad-arg-probe").unwrap();
+    let corrupt = call(&["uat", "status"], 4);
+    assert_eq!(corrupt["code"], "ERR_VAULT_INTEGRITY");
+    assert_eq!(corrupt["keys"], corrupt["params"]["keys"]);
+    assert_eq!(corrupt["keys"][0]["status"], "corrupt");
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn launcher_prefers_path_falls_back_and_ignores_project_shadow() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home with spaces");
+    let bin = home.join(".hello-my-harness/bin");
+    let dir = tmp.path().join("test project");
+    let tools = tmp.path().join("test tools");
+    for folder in [&bin, &dir, &tools] {
+        fs::create_dir_all(folder).unwrap();
+    }
+    run(&home, &dir, &["uat", "init"], 0);
+    #[cfg(windows)]
+    let (name, mut launcher, system) = (
+        "hmh.exe",
+        {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/c", "uat-report\\uat-vault.cmd"]);
+            c
+        },
+        std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32"),
+    );
+    #[cfg(unix)]
+    let (name, mut launcher, system) = (
+        "hmh",
+        Command::new(dir.join("uat-report/uat-vault.sh")),
+        std::path::PathBuf::from("/usr/bin"),
+    );
+    let binary = env!("CARGO_BIN_EXE_hmh");
+    fs::write(dir.join(name), "never execute from cwd").unwrap();
+    fs::copy(binary, tools.join(name)).unwrap();
+    launcher
+        .env("PATH", std::env::join_paths([&tools, &system]).unwrap())
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .current_dir(&dir)
+        .stdin(Stdio::null());
+    for pass in 0..2 {
+        if pass == 1 {
+            fs::remove_file(tools.join(name)).unwrap();
+            fs::copy(binary, bin.join(name)).unwrap();
+        }
+        let out = launcher.output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{:?}", out.stderr);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()["code"],
+            "ERR_TTY_REQUIRED"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn bootstrap_forwards_both_streams_and_only_contract_exit_codes() {

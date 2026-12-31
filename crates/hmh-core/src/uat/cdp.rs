@@ -13,12 +13,14 @@ use tungstenite::{Message, WebSocket, client::client_with_config, protocol::WebS
 use url::Url;
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination<'a> {
     Field(&'a str),
     Cookie(&'a str),
     LocalStorage(&'a str),
     Header(&'a str),
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Injection<'a> {
     pub journey: &'a str,
     pub cdp: &'a str,
@@ -396,7 +398,7 @@ impl Engine {
         let value = vault.open(input.key)?;
         let code;
         let text = if record.kind == Kind::Totp {
-            code = totp(&value, chrono::Utc::now().timestamp() as u64)?;
+            code = totp(&value, chrono::Utc::now().timestamp().max(0) as u64)?;
             code.as_str()
         } else {
             std::str::from_utf8(&value).map_err(|_| Code::ErrSecretFormat)?
@@ -437,7 +439,7 @@ impl Engine {
                 return Err(Code::ErrCdp.into());
             }
         }
-        Ok(json!({"ok":true,"key":input.key,"action":action}))
+        Ok(json!({"key":input.key,"action":action}))
     }
 
     pub fn uat_restore_storage(&self, cwd: &Path, journey: &str, cdp: &str) -> Result<Value> {

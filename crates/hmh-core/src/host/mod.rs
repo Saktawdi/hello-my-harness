@@ -3,7 +3,7 @@ use crate::{
     registry::{atomic, guard, hash, is_link, name, present},
     source::SKILLS,
 };
-use chrono::Local;
+use chrono::Utc;
 use data_encoding::BASE64;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::{
 };
 use url::Url;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub rule: PathBuf,
     pub skills: PathBuf,
@@ -36,8 +36,18 @@ impl Host {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum Snapshot {
     Missing,
-    Link { target: PathBuf, directory: bool },
-    File { data: String, mode: u32 },
+    Link {
+        target: PathBuf,
+        directory: bool,
+    },
+    #[cfg(windows)]
+    Junction {
+        target: PathBuf,
+    },
+    File {
+        data: String,
+        mode: u32,
+    },
     Directory(BTreeMap<String, Snapshot>),
 }
 
@@ -51,12 +61,23 @@ impl Snapshot {
     fn digest(&self) -> Result<String> {
         Ok(hash(serde_json::to_vec(self)?))
     }
-    fn read(path: &Path) -> Result<Self> {
+    fn read(path: &Path, _directory_hint: bool) -> Result<Self> {
         guard(path.parent().ok_or(Code::ErrUnsafePath)?)?;
         if !present(path)? {
             return Ok(Self::Missing);
         }
         let meta = fs::symlink_metadata(path)?;
+        // Some Rust versions also report junctions as symlinks. Inspect the
+        // mount-point tag first, without following even a dangling target.
+        #[cfg(windows)]
+        if is_link(&meta)
+            && let Ok(target) = junction::get_target(path)
+        {
+            if !target.is_absolute() {
+                return Err(Code::ErrUnsafePath.into());
+            }
+            return Ok(Self::Junction { target });
+        }
         if meta.is_symlink() {
             #[cfg(windows)]
             let directory = {
@@ -64,7 +85,7 @@ impl Snapshot {
                 meta.file_type().is_symlink_dir()
             };
             #[cfg(not(windows))]
-            let directory = path.is_dir();
+            let directory = fs::metadata(path).map_or(_directory_hint, |m| m.is_dir());
             return Ok(Self::Link {
                 target: fs::read_link(path)?,
                 directory,
@@ -96,7 +117,7 @@ impl Snapshot {
                 .file_name()
                 .into_string()
                 .map_err(|_| Code::ErrUnsafePath)?;
-            items.insert(key, Self::read(&child.path())?);
+            items.insert(key, Self::read(&child.path(), false)?);
         }
         Ok(Self::Directory(items))
     }
@@ -104,6 +125,13 @@ impl Snapshot {
     fn write(&self, path: &Path) -> Result<()> {
         match self {
             Self::Missing => (),
+            #[cfg(windows)]
+            Self::Junction { target } => {
+                if !target.is_absolute() {
+                    return Err(Code::ErrUnsafePath.into());
+                }
+                junction::create(target, path)?;
+            }
             Self::File { data, mode: _mode } => {
                 atomic(
                     path,
@@ -143,13 +171,25 @@ impl Snapshot {
                     } else {
                         symlink_file(target, path)
                     }
-                    .map_err(|_| Code::ErrManualRequired)?;
+                    .map_err(symlink_error)?;
                 }
                 #[cfg(unix)]
                 std::os::unix::fs::symlink(target, path)?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn symlink_error(e: std::io::Error) -> crate::Error {
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+    if e.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD)
+        || e.kind() == std::io::ErrorKind::PermissionDenied
+    {
+        Code::ErrManualRequired.with(json!({"reason":"SYMLINK_PRIVILEGE","hint":"--copy-global"}))
+    } else {
+        e.into()
     }
 }
 
@@ -189,6 +229,85 @@ fn claude_frontmatter(body: &str) -> String {
     format!("---{eol}{FLAG}{eol}{rest}")
 }
 
+fn excluded_asset(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    lower.starts_with('.')
+        || lower.contains(".bak")
+        || lower.ends_with('~')
+        || matches!(
+            lower.as_str(),
+            "node_modules"
+                | "target"
+                | "__pycache__"
+                | "thumbs.db"
+                | "uat-report"
+                | "id_rsa"
+                | "id_ed25519"
+        )
+        || [
+            "secret",
+            "credential",
+            "password",
+            "private_key",
+            "private-key",
+            "token",
+        ]
+        .iter()
+        .any(|term| lower.contains(term))
+        || [
+            ".key", ".pem", ".pfx", ".p12", ".env", ".log", ".kdbx", ".jks", ".der",
+        ]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn skill_assets(dir: &Path, root: bool) -> Result<BTreeMap<String, Snapshot>> {
+    let mut assets = BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let file = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| Code::ErrUnsafePath)?;
+        if (root && file == "SKILL.md") || excluded_asset(&file) {
+            continue;
+        }
+        let path = crate::registry::under(dir, &file)?;
+        let meta = fs::symlink_metadata(&path)?;
+        let snapshot = if meta.is_dir() && !is_link(&meta) {
+            let children = skill_assets(&path, false)?;
+            if children.is_empty() {
+                continue;
+            }
+            Snapshot::Directory(children)
+        } else if meta.is_file() && !is_link(&meta) {
+            let data = zeroize::Zeroizing::new(fs::read(&path)?);
+            if crate::doctor::sensitive(&String::from_utf8_lossy(&data)) {
+                continue;
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 != 0 {
+                    0o700
+                } else {
+                    0o600
+                }
+            };
+            #[cfg(not(unix))]
+            let mode = 0o600;
+            Snapshot::File {
+                data: BASE64.encode(&data),
+                mode,
+            }
+        } else {
+            return Err(Code::ErrUnsafePath.into());
+        };
+        assets.insert(file, snapshot);
+    }
+    Ok(assets)
+}
+
 fn projection(path: &Path, id: &str, item: &str, copy: bool) -> Result<Snapshot> {
     let src = if item == "rule" {
         // Serialize the same native separators that read_link returns on Windows.
@@ -217,18 +336,8 @@ fn projection(path: &Path, id: &str, item: &str, copy: bool) -> Result<Snapshot>
     if id == "claude" {
         body = claude_frontmatter(&body);
     }
-    let mut contents = BTreeMap::from([("SKILL.md".into(), Snapshot::file(body))]);
-    let yaml = src.join("agents/openai.yaml");
-    guard(&yaml)?;
-    if yaml.is_file() {
-        contents.insert(
-            "agents".into(),
-            Snapshot::Directory(BTreeMap::from([(
-                "openai.yaml".into(),
-                Snapshot::file(fs::read(yaml)?),
-            )])),
-        );
-    }
+    let mut contents = skill_assets(&src, true)?;
+    contents.insert("SKILL.md".into(), Snapshot::file(body));
     Ok(Snapshot::Directory(contents))
 }
 
@@ -359,7 +468,7 @@ impl Engine {
                     created_parents,
                 });
             }
-            let stamp = Local::now().format("%Y%m%d-%H%M%S-%3f").to_string();
+            let stamp = Utc::now().format("%Y%m%d-%H%M%S-%3f").to_string();
             let bytes = serde_json::to_vec(&snapshots)?;
             for seq in 0..1000 {
                 let file = format!("{stamp}-{seq:03}.bak");
@@ -382,7 +491,7 @@ impl Engine {
             .iter()
             .zip(updates)
             .try_for_each(|((path, stage), u)| -> Result<()> {
-                if Snapshot::read(path)? != u.old {
+                if Snapshot::read(path, SKILLS.contains(&u.item.as_str()))? != u.old {
                     return Err(Code::ErrConflict.into());
                 }
                 if u.old != Snapshot::Missing {
@@ -420,12 +529,13 @@ impl Engine {
             if dest.starts_with(&source) || source.starts_with(&dest) {
                 return Err(Code::ErrUnsafePath.into());
             }
-            if item == "rule"
-                && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !is_link(&m))
-            {
-                return Err(Code::ErrConflict.into());
+            if item == "rule" {
+                guard(dest.parent().ok_or(Code::ErrUnsafePath)?)?;
+                if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !is_link(&m)) {
+                    return Err(Code::ErrConflict.with(json!({"items":[item]})));
+                }
             }
-            let old = Snapshot::read(&dest)?;
+            let old = Snapshot::read(&dest, item != "rule")?;
             let new = projection(&source, id, item, copy)?;
             if old == new {
                 status.insert(item, "CURRENT");
@@ -449,7 +559,7 @@ impl Engine {
         let backup = if apply {
             self.install(id, &host, &updates, true)?
         } else {
-            None
+            self.backup_files(id)?.into_iter().next()
         };
         if apply {
             for u in &updates {
@@ -466,6 +576,36 @@ impl Engine {
         self.project_host(id, copy, false, false)
     }
 
+    /// Newest first. Only basenames are exposed, never backup contents.
+    pub fn global_backups(&self, id: &str) -> Result<Vec<String>> {
+        self.get_host(id)?;
+        self.backup_files(id)
+    }
+
+    fn backup_files(&self, id: &str) -> Result<Vec<String>> {
+        let dir = self.data.join("backups").join(id);
+        guard(&dir)?;
+        let mut files = Vec::new();
+        if present(&dir)? {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                let Ok(file) = item.file_name().into_string() else {
+                    continue;
+                };
+                if file.ends_with(".bak") && name(&file).is_ok() {
+                    let meta = fs::symlink_metadata(item.path())?;
+                    if meta.is_file() && !is_link(&meta) && meta.len() > 0 {
+                        // Earlier releases used local time. A new UTC filename
+                        // may sort before yesterday's latest local snapshot.
+                        files.push((meta.modified()?, file));
+                    }
+                }
+            }
+        }
+        files.sort_unstable_by(|a, b| b.cmp(a));
+        Ok(files.into_iter().map(|(_, file)| file).collect())
+    }
+
     pub fn global_rollback(&self, id: &str, file: Option<&str>) -> Result<Value> {
         let _lock = self.lock()?;
         let host = self.get_host(id)?;
@@ -479,10 +619,10 @@ impl Engine {
                 name(value)?;
                 value.to_owned()
             }
-            None => fs::read_dir(&dir)?
-                .filter_map(|v| v.ok()?.file_name().into_string().ok())
-                .filter(|s| s.ends_with(".bak"))
-                .max()
+            None => self
+                .backup_files(id)?
+                .into_iter()
+                .next()
                 .ok_or(Code::ErrBackupMissing)?,
         };
         let path = dir.join(&file);
@@ -492,12 +632,12 @@ impl Engine {
         let mut cleanup = Vec::new();
         for r in records {
             let dest = host.file(&r.item)?;
-            let old = Snapshot::read(&dest)?;
+            let old = Snapshot::read(&dest, SKILLS.contains(&r.item.as_str()))?;
             if old == r.previous {
                 continue;
             }
             if old.digest()? != r.installed {
-                return Err(Code::ErrDriftConflict.into());
+                return Err(Code::ErrDriftConflict.with(json!({"item":r.item})));
             }
             for dir in dest.ancestors().skip(1).take(r.created_parents) {
                 if !dir.starts_with(&self.home) || dir == self.home {
@@ -540,7 +680,7 @@ impl Engine {
             return Err(Code::ErrConflict.into());
         }
         crate::doctor::validate_mcp(&path, contents)?;
-        let old = Snapshot::read(&path)?;
+        let old = Snapshot::read(&path, false)?;
         let new = Snapshot::file(contents);
         if old == new {
             return Ok(None);
@@ -565,6 +705,19 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::claude_frontmatter;
+
+    #[cfg(windows)]
+    #[test]
+    fn missing_symlink_privilege_suggests_copy_mode() {
+        let error = super::symlink_error(std::io::Error::from_raw_os_error(1314));
+        assert_eq!(error.code, crate::Code::ErrManualRequired);
+        assert_eq!(error.params["reason"], "SYMLINK_PRIVILEGE");
+        assert_eq!(error.params["hint"], "--copy-global");
+        assert_eq!(
+            super::symlink_error(std::io::Error::from_raw_os_error(2)).code,
+            crate::Code::ErrIo
+        );
+    }
 
     #[test]
     fn frontmatter_preserves_crlf_and_is_idempotent() {
