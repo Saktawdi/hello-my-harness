@@ -6,6 +6,8 @@ hello-my-harness is a shared repository of engineering guidelines for AI coding 
 
 Switch assistants without maintaining three copies of your rules. Keep review, acceptance testing, and release workflows in one place, sync them to each assistant’s user directory, and leave project-specific rules in the project.
 
+The optional companion desktop app, [HMH Desk](https://github.com/Saktawdi/hmh-desk), provides a project board and UAT approval interface using your existing `~/.hello-my-harness/` data. With `HMH Desk v0.1.4`, the agent proposes metadata such as the site `origin` and credential type; you enter credentials locally, approve each authorization request once, and can review or revoke access. The `hmh` CLI also works independently.
+
 ## Features
 
 - **One source for three hosts.** Install the same global rules and six skills in each host’s expected locations.
